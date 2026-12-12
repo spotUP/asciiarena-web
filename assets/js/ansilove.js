@@ -805,6 +805,8 @@ var AnsiLove = (function () {
         validatedOptions.imagedata = ((typeof options.imagedata === "number") && options.imagedata >= 0 && options.imagedata <= 1) ? options.imagedata : 0;
         // "rows", must be a number greater than 0. Defaults to 26.
         validatedOptions.rows = ((typeof options.rows === "number") && options.rows > 0) ? options.rows : 26;
+        // aSCIIaRENA addition: "maxRows", stop parsing an ANSI file after it has scrolled this many rows. Defaults to no limit.
+        validatedOptions.maxRows = ((typeof options.maxRows === "number") && options.maxRows > 0) ? options.maxRows : Infinity;
         // "2J", must be a number 0 or 1. Defaults to 1.
         validatedOptions["2J"] = ((typeof options["2J"] === "number") && options["2J"] >= 0 && options["2J"] <= 1) ? options["2J"] : 1;
         // "filetype", can be any string, since readBytes() defaults to the ANSI renderer if it is unrecognised.
@@ -1066,7 +1068,7 @@ var AnsiLove = (function () {
                 });
             }
 
-            while (!file.eof()) {
+            while (!file.eof() && topOfScreen < options.maxRows) {
                 // Obtain the current character <code>.
                 code = file.get();
                 if (escaped) {

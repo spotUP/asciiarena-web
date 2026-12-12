@@ -5,6 +5,7 @@ import SiteLayout from "@/components/layout/SiteLayout";
 import PasteActions from "@/components/paste/PasteActions";
 import PasteArtView from "@/components/paste/PasteArtView";
 import { canModerate } from "@/lib/forum/rules";
+import { PREVIEW_SIZE } from "@/lib/paste";
 import { getPaste, pasteDate } from "@/lib/pasteDb";
 import { getSession } from "@/lib/session";
 import { sameUserId } from "@/lib/userId";
@@ -17,9 +18,15 @@ interface PageProps {
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const paste = await getPaste((await params).slug);
+  const images = paste && [{ url: `/paste/${paste.slug}/image`, ...PREVIEW_SIZE, alt: paste.title }];
   const title = paste ? `${paste.title} by ${paste.nick ?? "unknown"} | aSCIIaRENA` : "Paste | aSCIIaRENA";
   // Unlisted: whoever has the link sees it, search engines do not.
-  return { title, openGraph: { title }, robots: { index: false } };
+  return {
+    title,
+    openGraph: { title, siteName: "aSCIIaRENA", ...(images && { images }) },
+    ...(images && { twitter: { card: "summary_large_image", title, images } }),
+    robots: { index: false },
+  };
 }
 
 export default async function PasteViewPage({ params }: PageProps) {

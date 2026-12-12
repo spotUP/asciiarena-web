@@ -7,6 +7,8 @@ import { decodeReleaseText, isRenderableArt, looksLikeCp437Art } from "@/lib/rel
 /** Raw bytes. As base64 this stays below the 1 MB server action limit. */
 export const MAX_PASTE_BYTES = 256 * 1024;
 export const MAX_PASTE_TITLE = 120;
+/** Link preview. Cards are 1.91:1; 1280 is 80 columns of 8 pixels, doubled. */
+export const PREVIEW_SIZE = { width: 1280, height: 672 };
 
 export interface PasteArt {
   kind: "ascii" | "ansi";
