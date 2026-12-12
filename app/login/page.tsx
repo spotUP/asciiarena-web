@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { auth } from "@/lib/auth";
 import SiteLayout from "@/components/layout/SiteLayout";
-import Script from "next/script";
+import OpenLoginModal from "./OpenLoginModal";
 
 export default async function LoginPage({
   searchParams,
@@ -20,9 +20,7 @@ export default async function LoginPage({
       <div className="col-lg-12 apt-1 text-center">
         <p>Please log in to continue.</p>
       </div>
-      <Script id="open-login-modal" strategy="afterInteractive">{`
-        new bootstrap.Modal(document.getElementById('login')).show();
-      `}</Script>
+      <OpenLoginModal />
     </SiteLayout>
   );
 }
