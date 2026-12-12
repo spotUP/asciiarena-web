@@ -699,6 +699,21 @@ model forum_posts {
   @@fulltext([body], map: "ft_forum_post_body")
 }
 
+model pastes {
+  id            Int    @id @default(autoincrement()) @db.UnsignedInt
+  slug          String @unique(map: "uq_paste_slug") @db.Char(16)
+  user_id       Int    @db.UnsignedInt
+  title         String @db.VarChar(120)
+  kind          String @db.VarChar(8)
+  content       String @db.MediumText
+  font          String? @db.VarChar(32)
+  created_at    Int
+  deleted_at    Int?
+  deleted_by_id Int?   @db.UnsignedInt
+
+  @@index([user_id, id], map: "ix_user_pastes")
+}
+
 model forum_reports {
   id             Int     @id @default(autoincrement()) @db.UnsignedInt
   post_id        Int     @db.UnsignedInt

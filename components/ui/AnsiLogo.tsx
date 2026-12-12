@@ -47,7 +47,7 @@ function knockOutBlack(canvas: HTMLCanvasElement): void {
 }
 
 export default function AnsiLogo({ ansiB64, font, maxHeight = 220, transparentBg = false, columns }: AnsiLogoProps) {
-  const cacheKey = `${transparentBg ? "t" : "o"}:${columns ?? ""}:${ansiB64}`;
+  const cacheKey = `${transparentBg ? "t" : "o"}:${columns ?? ""}:${font ?? ""}:${ansiB64}`;
   const [src, setSrc] = useState<string | null>(() => ansiCache.get(cacheKey) ?? null);
 
   useEffect(() => {

@@ -56,6 +56,7 @@ const nextConfig: NextConfig = {
       { source: "/logout.php",      destination: "/",                 permanent: true },
       { source: "/messages.php",    destination: "/messages",         permanent: true },
       { source: "/submit.php",      destination: "/submit",           permanent: true },
+      { source: "/paste.php",       destination: "/paste",            permanent: true },
       { source: "/rss.php",         destination: "/rss.xml",          permanent: true },
       { source: "/release",         destination: "/collys",           permanent: false },
       {

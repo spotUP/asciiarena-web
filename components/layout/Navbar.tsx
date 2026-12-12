@@ -125,6 +125,7 @@ export default function Navbar({ session }: NavbarProps) {
                 <Link prefetch={false} className="dropdown-item ascii" href="/submit#ascii_mag">ASCII Mag</Link>
                 <Link prefetch={false} className="dropdown-item ascii" href="/submit#request">Request</Link>
                 <Link prefetch={false} className="dropdown-item ascii" href="/submit#sitelogo">aSCIIaRENA Logo</Link>
+                <Link prefetch={false} className="dropdown-item ascii" href="/paste">Paste</Link>
               </div>
             </li>
 
