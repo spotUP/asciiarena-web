@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db";
 import { Prisma } from "@/lib/generated/prisma/client";
+import { insertReturningId } from "@/lib/insertId";
 import { broadcast } from "@/lib/live";
 import { urlsafe } from "@/lib/utils";
 
@@ -21,14 +22,10 @@ export async function ensureArtistId(rawNick: string): Promise<number | null> {
   );
   if (existing[0]) return existing[0].id;
   const slug = urlsafe(nick);
-  await prisma.$executeRaw(
+  const id = await insertReturningId(
     Prisma.sql`INSERT INTO artists (nick, artisturl) VALUES (${nick}, ${slug})`
   );
-  const created = await prisma.$queryRaw<[{ id: number }]>(
-    Prisma.sql`SELECT LAST_INSERT_ID() AS id`
-  );
-  const id = created[0]?.id ?? null;
-  if (id) broadcast("site:artists", { type: "added", nick });
+  broadcast("site:artists", { type: "added", nick });
   return id;
 }
 
@@ -45,14 +42,10 @@ export async function ensureCrewId(rawName: string): Promise<number | null> {
   );
   if (existing[0]) return existing[0].id;
   const slug = urlsafe(name);
-  await prisma.$executeRaw(
+  const id = await insertReturningId(
     Prisma.sql`INSERT INTO crews (name, crewurl) VALUES (${name}, ${slug})`
   );
-  const created = await prisma.$queryRaw<[{ id: number }]>(
-    Prisma.sql`SELECT LAST_INSERT_ID() AS id`
-  );
-  const id = created[0]?.id ?? null;
-  if (id) broadcast("site:crews", { type: "added", name });
+  broadcast("site:crews", { type: "added", name });
   return id;
 }
 

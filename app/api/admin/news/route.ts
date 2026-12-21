@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
+import { insertReturningId } from "@/lib/insertId";
+import { Prisma } from "@/lib/generated/prisma/client";
 import { auth } from "@/lib/auth";
 import { apiError, apiOk } from "@/lib/utils";
 import { normalizeMessageText } from "@/lib/normalizeText";
@@ -67,14 +69,13 @@ export async function POST(request: NextRequest) {
   const { title, body, published = false, banner = true } = parsed.data;
   const authorId = Number((session.user as { id?: string }).id);
 
-  await prisma.$executeRaw`
+  const id = await insertReturningId(Prisma.sql`
     INSERT INTO news (title, body, published, banner, created_by_id, created_at, updated_at)
     VALUES (${title}, ${body}, ${published ? 1 : 0}, ${banner ? 1 : 0},
             ${Number.isFinite(authorId) ? authorId : null}, UNIX_TIMESTAMP(), UNIX_TIMESTAMP())
-  `;
-  const [row] = await prisma.$queryRaw<[{ id: number }]>`SELECT LAST_INSERT_ID() AS id`;
+  `);
 
-  return apiOk({ ok: true, id: Number(row?.id ?? 0) });
+  return apiOk({ ok: true, id });
 }
 
 export async function PATCH(request: NextRequest) {

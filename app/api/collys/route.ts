@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { revalidateTag } from "next/cache";
 import { prisma } from "@/lib/db";
+import { insertReturningId } from "@/lib/insertId";
 import { auth } from "@/lib/auth";
 import {
   apiError,
@@ -242,16 +243,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const soundtrack = (String(formData.get("soundtrack") ?? "").trim() || trailerMeta.soundtrack) || null;
 
   // Insert colly
-  await prisma.$executeRaw(
+  const collyId = await insertReturningId(
     Prisma.sql`INSERT INTO collys (name, filename, type, year, month, day, file_id, filesize, uploader, uploader_id, timestamp, view_counter, downloads, broken, render_font, render_fg, render_bg, soundtrack)
       VALUES (${name}, ${filename}, ${type}, ${year}, ${month}, ${day}, ${file_id}, ${filesize}, ${uploaderNick}, ${uploaderId}, UNIX_TIMESTAMP(), 0, 0, 0, ${render_font}, ${render_fg}, ${render_bg}, ${soundtrack})`
   );
-
-  const insertedRow = await prisma.$queryRaw<[{ rowid: number }]>(
-    Prisma.sql`SELECT LAST_INSERT_ID() AS rowid`
-  );
-  const collyId = insertedRow[0]?.rowid;
-  if (!collyId) return apiError("Failed to insert colly", 500);
 
   // Full-content search index: store the decoded plain text (same path used for
   // display/logo indexing). Non-fatal — search degrades gracefully without it.

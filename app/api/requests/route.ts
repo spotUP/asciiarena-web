@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
+import { insertReturningId } from "@/lib/insertId";
 import { auth } from "@/lib/auth";
 import { apiError, apiOk, notifyDiscord, REQUEST_WEBHOOK, REQ_SORT_COLS, safeSort } from "@/lib/utils";
 import { Prisma } from "@/lib/generated/prisma/client";
@@ -109,10 +110,10 @@ export async function POST(request: NextRequest) {
 
   const userId = parseInt(session.user.id);
 
-  await prisma.$executeRaw`
+  const reqId = await insertReturningId(Prisma.sql`
     INSERT INTO requests (title, description, requestedby, timestamp)
     VALUES (${title}, ${description}, ${userId}, UNIX_TIMESTAMP())
-  `;
+  `);
 
   const nick = session.user.name ?? String(userId);
   await notifyDiscord(
@@ -120,9 +121,7 @@ export async function POST(request: NextRequest) {
     `New request by **${nick}**: ${title}\n${description}`
   );
 
-  const inserted = await prisma.$queryRaw<[{ id: number }]>`SELECT LAST_INSERT_ID() AS id`;
-  const reqId = inserted[0]?.id;
-  await broadcastActivityIfAllowed(userId, "request", { type: "request", nick, target: title, targetUrl: reqId ? `/requests/${reqId}` : "/requests", timestamp: Math.floor(Date.now() / 1000) });
+  await broadcastActivityIfAllowed(userId, "request", { type: "request", nick, target: title, targetUrl: `/requests/${reqId}`, timestamp: Math.floor(Date.now() / 1000) });
   broadcast("site:requests", { type: "added", id: reqId, title });
 
   return apiOk({ status: true }, 201);
