@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { NextRequest } from "next/server";
+import { revalidateTag } from "next/cache";
 import { unlinkSync, existsSync } from "fs";
 import path from "path";
 import { prisma } from "@/lib/db";
@@ -208,6 +209,13 @@ export async function DELETE(request: NextRequest) {
       UPDATE users SET uploaded = GREATEST(0, uploaded - ${filesize}) WHERE id = ${uploader_id}
     `;
   }
+
+  // Expire at once: the "default" profile would serve the deleted colly one
+  // more time, to exactly the refresh the broadcast triggers.
+  for (const tag of ["latest-collys", "site:stats", "site:top-uploaders", "site:most-viewed"]) {
+    revalidateTag(tag, { expire: 0 });
+  }
+  broadcast("site:releases", { type: "deleted" });
 
   return apiOk({ status: true });
 }

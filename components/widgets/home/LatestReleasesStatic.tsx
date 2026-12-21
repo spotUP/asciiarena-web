@@ -72,7 +72,7 @@ const getLatestReleasesForHero = unstable_cache(
   async (count: number, collectionsPath: string, magsPath: string, appsPath: string) =>
     buildHero(false, count, collectionsPath, magsPath, appsPath),
   ["latest-releases-hero"],
-  { revalidate: 240 },
+  { revalidate: 240, tags: ["latest-collys"] },
 );
 
 // RANDOM is deliberately NOT cached, at any layer. Caching the query caches the
