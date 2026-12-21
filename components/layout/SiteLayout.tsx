@@ -11,6 +11,7 @@ import LeftSidebar from "./LeftSidebar";
 import RightSidebar from "./RightSidebar";
 import LiveRefresh from "@/components/widgets/LiveRefresh";
 import ModemAnim from "./ModemAnim";
+import CrtOverlay from "./CrtOverlay";
 import { buildLogoHeaderRowsQuery } from "@/lib/logo-header-query";
 
 export type SiteLayoutProps = {
@@ -91,7 +92,7 @@ export default async function SiteLayout({ title, children }: SiteLayoutProps) {
       )}
       <ModemAnim enabled={showAnim} />
 
-      {showCrt && <div className="scanlines"></div>}
+      {showCrt && <CrtOverlay />}
       <div className="vignette"></div>
 
       <Navbar session={session} />

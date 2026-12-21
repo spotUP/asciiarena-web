@@ -86,7 +86,8 @@ h2.bg-header { margin: 0 !important; max-width: 100%; overflow: hidden; }
 .navbar .nav-link, .navbar .navbar-brand {
   padding-top: 0 !important;
   padding-bottom: 0 !important;
-  line-height: 21px !important;
+  /* 20, not 21: an odd leftover puts the 16px text on a half pixel. */
+  line-height: 20px !important;
   height: 21px;
 }
 .navbar .nav-item {

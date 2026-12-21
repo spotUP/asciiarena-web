@@ -7,6 +7,7 @@ import LiveFeedSettings from "./LiveFeedSettings";
 import WidgetSettings from "./WidgetSettings";
 import DosSelect from "@/components/ui/DosSelect";
 import { COUNTRIES } from "@/lib/countries";
+import { CRT_PARAMS, CRT_STYLES, setCrtStyle, setCrtValues, useCrtStyle, useCrtValues } from "@/lib/crtStyle";
 
 interface ArtistHandle {
   id: number;
@@ -86,6 +87,8 @@ interface SettingsFormProps {
 }
 
 export default function SettingsForm({ initialSettings }: SettingsFormProps) {
+  const crtStyle = useCrtStyle();
+  const crtValues = useCrtValues(crtStyle);
   const [settings, setSettings] = useState<Settings>(initialSettings ?? EMPTY_SETTINGS);
   const [activeTab, setActiveTab] = useState<TabId>("profile");
 
@@ -446,6 +449,37 @@ export default function SettingsForm({ initialSettings }: SettingsFormProps) {
           </div>
         </div>
       </div>
+
+      {(settings.crt_effect ?? 0) === 1 && (
+        <>
+          <div className="row amb-1"><div className="col-12 apt-1">CRT style (this browser only)</div></div>
+          <div className="row amb-1">
+            <div className="col-xs-12 col-md-6">
+              <DosSelect width={200} value={crtStyle} options={[...CRT_STYLES]} onChange={setCrtStyle} />
+            </div>
+          </div>
+          {CRT_PARAMS[crtStyle].map(({ key, label, max }) => (
+            <div key={key} className="row amb-1">
+              <div className="col-12">
+                <label htmlFor={`crt_${key}`}>{label}: {crtValues[key]}%</label>
+                <input
+                  type="range" className="dos-range" id={`crt_${key}`}
+                  min={0} max={max} value={crtValues[key]}
+                  onChange={(e) => setCrtValues(crtStyle, { [key]: Number(e.target.value) })}
+                />
+              </div>
+            </div>
+          ))}
+          <div className="row amb-1">
+            <div className="col-12">
+              <input
+                type="button" className="btn-big" value="Reset this style"
+                onClick={() => setCrtValues(crtStyle, null)}
+              />
+            </div>
+          </div>
+        </>
+      )}
 
       <div className="row amb-1">
         <div className="col-12">
