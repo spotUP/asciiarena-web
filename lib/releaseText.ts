@@ -151,27 +151,32 @@ export function isAnsiAnimation(bytes: Uint8Array): boolean {
   return false;
 }
 
+/** Characters real UTF-8 art and text use: printable Latin-1, plus the
+ *  punctuation, symbol, box-drawing and block ranges. CP437 pairs misread as
+ *  UTF-8 land almost entirely outside these (U+0080-9F, U+0100-07FF).
+ *  shortcut: UTF-8 in other scripts (Cyrillic, Greek) still reads as CP437,
+ *  widen this if such a colly turns up. */
+function isArtChar(char: string): boolean {
+  const code = char.codePointAt(0)!;
+  return (code >= 0xa0 && code <= 0xff) || (code >= 0x2000 && code <= 0x2bff);
+}
+
 export function decodeReleaseText(bytes: Uint8Array, encoding: ReleaseTextEncoding): string {
   if (encoding === "cp437") return decodeCp437Bytes(bytes);
 
   try {
     const utf8 = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    // CP437 files with box-drawing / block chars (0xC0-0xDF) often form
-    // accidental valid UTF-8 sequences: e.g. ╒═ (0xD5 0xCD) decodes as a
-    // single 2-byte character instead of two glyphs, shifting art left.
-    // Heuristic: if ≥80% of the high bytes survived as distinct non-ASCII
-    // chars, it's genuine UTF-8. If multi-byte sequences consumed many
-    // high bytes, it's CP437 in disguise — re-decode as CP437.
+    // CP437 files with box-drawing / block chars (0xC0-0xDF) can form
+    // accidental valid UTF-8: e.g. ╒═ (0xD5 0xCD) decodes as one Armenian
+    // letter instead of two glyphs, shifting art left. Judge by WHICH
+    // characters came out, not how many: genuine UTF-8 always spends 2+ bytes
+    // per character, so a byte-to-character ratio rejects every real UTF-8 file.
+    const highChars = [...utf8].filter(c => c.codePointAt(0)! >= 0x80);
     const highByteCount = bytes.reduce((c, b) => c + (b >= 0x80 ? 1 : 0), 0);
     // Only re-decode when there are enough high bytes to be confident
     // it's an art file, not a UTF-8 snippet like "café".
-    if (highByteCount >= 16) {
-      const nonAsciiChars = [...utf8].filter(c => c.codePointAt(0)! >= 0x80).length;
-      // Each valid multi-byte UTF-8 sequence turns 2-4 high bytes into 1 char.
-      // If we lost >20% of them, it's CP437 box-art in disguise, not UTF-8.
-      if (nonAsciiChars < highByteCount * 0.8) {
-        return decodeCp437Bytes(bytes);
-      }
+    if (highByteCount >= 16 && highChars.filter(isArtChar).length < highChars.length * 0.8) {
+      return decodeCp437Bytes(bytes);
     }
     return utf8;
   } catch {
