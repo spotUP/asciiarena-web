@@ -189,6 +189,21 @@ export function decodeReleaseText(bytes: Uint8Array, encoding: ReleaseTextEncodi
   }
 }
 
+/** Undo an editor's UTF-8 save of Amiga art: one Latin-1 byte per character, as
+ *  an Amiga reads it. Bytes come back untouched unless the whole file is valid
+ *  UTF-8 AND every character fits printable Latin-1, so Latin-1, CP437, binary
+ *  and Unicode box art are never rewritten. */
+export function utf8ToLatin1(bytes: Uint8Array): Uint8Array {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return bytes;
+  }
+  if (/[\u0080-\u009f\u0100-\uffff]/.test(text)) return bytes;
+  return Uint8Array.from(text, c => c.charCodeAt(0));
+}
+
 export function escapeHtmlText(text: string): string {
   return text
     .replace(/&/g, "&amp;")

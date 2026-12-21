@@ -24,6 +24,7 @@ import { readCollyText } from "@/lib/collyText";
 import { buildLogoRowsFromMap } from "@/lib/collyLogoRows";
 import { parseCollyBytes } from "@/lib/collyTrailer";
 import { detectCollyType, COLLY_TYPES } from "@/lib/collyType";
+import { utf8ToLatin1 } from "@/lib/releaseText";
 
 interface CollyRow {
   id: number;
@@ -188,12 +189,24 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
 
   // File size limit: 10 MB
-  const bytes = await file.arrayBuffer();
-  const buffer = Buffer.from(bytes);
-  const filesize = buffer.byteLength;
-  if (filesize > 10_240_000) {
+  const uploaded = new Uint8Array(await file.arrayBuffer());
+  if (uploaded.byteLength > 10_240_000) {
     return apiError("The file is too large, contact an admin to upload this file", 400);
   }
+
+  // Use the submitter's explicit type when valid, else detect by CONTENT (an
+  // ANSI colly saved as .txt is still recognised as ANSI).
+  const formType = String(formData.get("type") ?? "").trim().toUpperCase();
+  let type = (COLLY_TYPES as string[]).includes(formType)
+    ? formType
+    : detectCollyType(uploaded, filename);
+  if (type === "ARCHIVE") type = "Archive"; // match the stored convention
+
+  // Amiga art re-saved as UTF-8 goes back to Latin-1, so a download is right on
+  // an Amiga too. Everything else passes through unchanged.
+  const bytes = type === "Archive" || type === "CP437" ? uploaded : utf8ToLatin1(uploaded);
+  const buffer = Buffer.from(bytes);
+  const filesize = buffer.byteLength;
 
   // Resolve upload path
   const collectionsPath = process.env.COLLECTIONS_PATH ?? "collections";
@@ -206,8 +219,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   if (!existsSync(uploadDir)) {
     await mkdir(uploadDir, { recursive: true });
   }
-  // The colly file is stored as-is — the editor's logo map goes to the DB, not
-  // into the file (no in-file tags).
+  // Apart from the UTF-8 repair above, the file is stored as-is — the editor's
+  // logo map goes to the DB, not into the file (no in-file tags).
   // Atomic write: replacing an existing colly in place hits the same EACCES
   // the .diz editor did (www-data-owned files, no group write), and a partial
   // write would corrupt an irreplaceable archive file.
@@ -218,19 +231,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (Array.isArray(parsed)) manualLogos = parsed.filter((l) => l && typeof l.line === "number" && String(l.caption ?? "").trim());
   } catch { /* no/!invalid map */ }
 
-  // Use the submitter's explicit type when valid, else detect by CONTENT (an
-  // ANSI colly saved as .txt is still recognised as ANSI).
-  const formType = String(formData.get("type") ?? "").trim().toUpperCase();
-  let type = (COLLY_TYPES as string[]).includes(formType)
-    ? formType
-    : detectCollyType(new Uint8Array(bytes), filename);
-  if (type === "ARCHIVE") type = "Archive"; // match the stored convention
-
   const file_id = filename + ".diz";
 
   // Per-colly render settings: the submit form wins, else seed from the file's
   // invisible trailer (SAUCE / key:value) so trailer-carrying files self-fill.
-  const { meta: trailerMeta } = parseCollyBytes(new Uint8Array(bytes));
+  const { meta: trailerMeta } = parseCollyBytes(bytes);
   const render_font = (String(formData.get("render_font") ?? "").trim() || trailerMeta.font) || null;
   const render_fg = (String(formData.get("render_fg") ?? "").trim() || trailerMeta.fg) || null;
   const render_bg = (String(formData.get("render_bg") ?? "").trim() || trailerMeta.bg) || null;
