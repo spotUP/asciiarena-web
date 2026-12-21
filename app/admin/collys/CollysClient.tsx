@@ -10,6 +10,7 @@ import DatePicker from "@/components/ui/DatePicker";
 import { formatPartialDate, parsePartialDate } from "@/lib/partialDate";
 import DosSelect from "@/components/ui/DosSelect";
 import ColorSwatch from "@/components/ui/ColorSwatch";
+import CedColorsCheckbox from "@/components/ui/CedColorsCheckbox";
 import SoundtrackPicker from "@/components/music/SoundtrackPicker";
 import CollyPreview, { type PreviewReport, type LogoEntry } from "@/components/submit/CollyPreview";
 import { FONTS } from "@/lib/ansilove";
@@ -567,6 +568,10 @@ export default function CollysClient() {
                   {(curType === "ASCII" || curType === "CP437") && (
                     <div className="row amb-1 align-items-center">
                       <div className="col-12 lightgrey amb-1">COLOURS</div>
+                      <div className="col-12">
+                        <CedColorsCheckbox id="adminCedColors" fg={fg} bg={bg}
+                          onChange={(f, b) => { edit(selected.id, "render_fg", f); edit(selected.id, "render_bg", b); }} />
+                      </div>
                       <div className="col-12" style={{ display: "flex", gap: "16px", alignItems: "center" }}>
                         <span className="lightgrey" style={{ display: "flex", gap: "8px", alignItems: "center" }}>
                           text <ColorSwatch current={fg || "#ff55ff"} onChange={v => edit(selected.id, "render_fg", v)} />

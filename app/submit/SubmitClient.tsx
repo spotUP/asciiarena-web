@@ -6,6 +6,7 @@ import DosSelect from "@/components/ui/DosSelect";
 import DatePicker from "@/components/ui/DatePicker";
 import { formatPartialDate, parsePartialDate } from "@/lib/partialDate";
 import ColorSwatch from "@/components/ui/ColorSwatch";
+import CedColorsCheckbox from "@/components/ui/CedColorsCheckbox";
 import SoundtrackPicker from "@/components/music/SoundtrackPicker";
 import { detectCollyType, COLLY_TYPES } from "@/lib/collyType";
 import CollyPreview, { type PreviewReport, type LogoEntry } from "@/components/submit/CollyPreview";
@@ -45,10 +46,6 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "request",  label: "REQUEST" },
   { id: "sitelogo", label: "LOGO" },
 ];
-
-// CygnusEd on a stock Workbench screen: black text on light grey.
-const CED_FG = "#000000";
-const CED_BG = "#aaaaaa";
 
 const VALID_HASHES = [
   "colly",
@@ -676,17 +673,8 @@ export default function SubmitClient({ artistList, crewList, bbsList }: SubmitCl
             {/* ANSI keeps its own colours; only ASCII / CP437 take a colour choice. */}
             {(collyType === "ASCII" || collyType === "CP437") && (
               <Field label="Colours">
-                <div className="form-check form-switch amb-1">
-                  <input
-                    type="checkbox" className="form-check-input" id="collyCedColors"
-                    checked={collyFg === CED_FG && collyBg === CED_BG}
-                    onChange={e => {
-                      setCollyFg(e.target.checked ? CED_FG : "");
-                      setCollyBg(e.target.checked ? CED_BG : "");
-                    }}
-                  />
-                  <label className="form-check-label" htmlFor="collyCedColors">Use CED colors</label>
-                </div>
+                <CedColorsCheckbox id="collyCedColors" fg={collyFg} bg={collyBg}
+                  onChange={(fg, bg) => { setCollyFg(fg); setCollyBg(bg); }} />
                 <div style={{ display: "flex", gap: "16px", alignItems: "center" }}>
                   <span className="lightgrey" style={{ display: "flex", gap: "8px", alignItems: "center" }}>
                     text <ColorSwatch current={collyFg || "#ff55ff"} onChange={setCollyFg} />
