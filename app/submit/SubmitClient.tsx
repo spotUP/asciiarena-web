@@ -46,6 +46,10 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "sitelogo", label: "LOGO" },
 ];
 
+// CygnusEd on a stock Workbench screen: black text on light grey.
+const CED_FG = "#000000";
+const CED_BG = "#aaaaaa";
+
 const VALID_HASHES = [
   "colly",
   "crew",
@@ -672,6 +676,17 @@ export default function SubmitClient({ artistList, crewList, bbsList }: SubmitCl
             {/* ANSI keeps its own colours; only ASCII / CP437 take a colour choice. */}
             {(collyType === "ASCII" || collyType === "CP437") && (
               <Field label="Colours">
+                <div className="form-check form-switch amb-1">
+                  <input
+                    type="checkbox" className="form-check-input" id="collyCedColors"
+                    checked={collyFg === CED_FG && collyBg === CED_BG}
+                    onChange={e => {
+                      setCollyFg(e.target.checked ? CED_FG : "");
+                      setCollyBg(e.target.checked ? CED_BG : "");
+                    }}
+                  />
+                  <label className="form-check-label" htmlFor="collyCedColors">Use CED colors</label>
+                </div>
                 <div style={{ display: "flex", gap: "16px", alignItems: "center" }}>
                   <span className="lightgrey" style={{ display: "flex", gap: "8px", alignItems: "center" }}>
                     text <ColorSwatch current={collyFg || "#ff55ff"} onChange={setCollyFg} />

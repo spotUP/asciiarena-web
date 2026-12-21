@@ -38,6 +38,7 @@ export default function ColorSwatch({ current, onChange }: { current: string; on
   return (
     <div ref={ref} style={{ position: "relative" }}>
       <button
+        type="button"
         onClick={() => setOpen(o => !o)}
         // One character wide was hard to hit and hard to see; two is still
         // on the 8x16 grid.
@@ -52,6 +53,7 @@ export default function ColorSwatch({ current, onChange }: { current: string; on
           {COLOR_OPTIONS.map(c => (
             <button
               key={c.value}
+              type="button"
               title={c.label}
               style={{
                 width: "20px", height: "20px", background: c.value, cursor: "pointer",
