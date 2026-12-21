@@ -51,8 +51,23 @@ export default function CrtOverlay() {
 
     const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
     let frame = 0;
-    let brighten = "";
+    let applied = "";
+    let drawn = "";
     const draw = (now: number) => {
+      frame = requestAnimationFrame(draw);
+      // Only the rolling band moves by itself. Every time factor in the shaders is a whole
+      // number, so they all repeat at 2 pi.
+      const moving = (valuesRef.current.band ?? 0) > 0 && !reducedMotion.matches;
+      const seconds = moving ? (now / 1000) % (2 * Math.PI) : 0;
+      // Lines repeat every 2 px; the remainder keeps the number small on long pages.
+      const offset = window.scrollY % 2;
+      // Redrawing an unchanged picture kept the GPU about 25% busy on an idle page.
+      const picture = [
+        window.innerWidth, window.innerHeight, devicePixelRatio, seconds, offset,
+        ...strengths.map(({ key }) => valuesRef.current[key]),
+      ].join();
+      if (picture === drawn) return;
+      drawn = picture;
       const w = Math.round(window.innerWidth * devicePixelRatio);
       const h = Math.round(window.innerHeight * devicePixelRatio);
       if (canvas.width !== w || canvas.height !== h) {
@@ -60,21 +75,21 @@ export default function CrtOverlay() {
         canvas.height = h;
         gl.viewport(0, 0, w, h);
       }
-      // Every time factor in the shaders is a whole number, so they all repeat at 2 pi.
-      gl.uniform1f(time, reducedMotion.matches ? 0 : (now / 1000) % (2 * Math.PI));
+      gl.uniform1f(time, seconds);
       gl.uniform1f(height, window.innerHeight);
-      // Lines repeat every 2 px; the remainder keeps the number small on long pages.
-      gl.uniform1f(scroll, window.scrollY % 2);
+      gl.uniform1f(scroll, offset);
       for (const { key, at } of strengths) gl.uniform1f(at, (valuesRef.current[key] ?? 0) / 100);
       // Brightens the page behind the canvas; a filter on the page itself would break its fixed bars.
-      const gain = `brightness(${scanlineGain(valuesRef.current.lines ?? 0, devicePixelRatio).toFixed(3)})`;
-      if (gain !== brighten) {
-        brighten = gain;
-        hostRef.current?.style.setProperty("backdrop-filter", gain);
-        hostRef.current?.style.setProperty("-webkit-backdrop-filter", gain);
+      // Brightening clips bright channels, which washes colors out. Saturating by the same factor
+      // cancels the average loss on the site palette; greys do not change.
+      const gain = scanlineGain(valuesRef.current.lines ?? 0, devicePixelRatio).toFixed(3);
+      const filter = `brightness(${gain}) saturate(${gain})`;
+      if (filter !== applied) {
+        applied = filter;
+        hostRef.current?.style.setProperty("backdrop-filter", filter);
+        hostRef.current?.style.setProperty("-webkit-backdrop-filter", filter);
       }
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      frame = requestAnimationFrame(draw);
     };
     frame = requestAnimationFrame(draw);
 
