@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { cleanLabel } from "@/lib/handleMatch";
 import type { LogoSection } from "@/lib/logoSections";
 
@@ -23,17 +24,41 @@ export interface LogoIndexProps {
   currentSection?: LogoSection | null;
 }
 
+const STORAGE_KEY = "logo-index";
+
 export default function LogoIndex({ entries, onJump, currentSection }: LogoIndexProps) {
+  // Collapsed state survives reloads; starts open so the server render matches.
+  const [open, setOpen] = useState(true);
+  useEffect(() => {
+    try { setOpen(window.localStorage.getItem(STORAGE_KEY) !== "closed"); } catch { /* ignore */ }
+  }, []);
+  const toggle = () => {
+    setOpen((o) => {
+      try { window.localStorage.setItem(STORAGE_KEY, o ? "closed" : "open"); } catch { /* ignore */ }
+      return !o;
+    });
+  };
+
   if (!entries.length) return null;
 
   return (
     <div className="container-fluid m-0 p-0 amb-1">
       <div className="header w-100 col-12">
-        <h2 className="ap-1 am-0 bg-header">LOGOS iN THiS COLLY ({entries.length})</h2>
+        <h2 className="ap-1 am-0 bg-header">
+          <button
+            type="button"
+            onClick={toggle}
+            aria-expanded={open}
+            style={{ background: "none", border: "none", padding: 0, margin: 0, color: "inherit", font: "inherit", textAlign: "left", cursor: "pointer", display: "block", width: "100%" }}
+          >
+            {open ? "[-]" : "[+]"} LOGOS iN THiS COLLY ({entries.length})
+          </button>
+        </h2>
       </div>
       {/* Wrapping columns: a 12-logo colly stays one short block and a 90-logo
           pack a few rows, so the art is never pushed off the screen. The column
           width is a multiple of the 8px cell. */}
+      {open && (
       <div
         className="bg-secondary ap-1"
         style={{
@@ -81,6 +106,7 @@ export default function LogoIndex({ entries, onJump, currentSection }: LogoIndex
           );
         })}
       </div>
+      )}
     </div>
   );
 }

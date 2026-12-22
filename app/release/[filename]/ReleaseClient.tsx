@@ -694,9 +694,16 @@ export default function ReleaseClient({
   const getScrollMetrics = useCallback(() => {
     const scrollEl = collyDivRef.current;
     if (!scrollEl) return null;
-    const viewH = scrollEl.clientHeight;
-    const maxScroll = scrollEl.scrollHeight - viewH;
-    const elTop = scrollEl.getBoundingClientRect().top;
+    // Centre on the part of the viewer that is on screen: the box is 100vh but
+    // sits under the header and logo index, so its bottom is often off screen.
+    const rect = scrollEl.getBoundingClientRect();
+    const visTop = Math.max(rect.top, 0);
+    const visBottom = Math.min(rect.bottom, window.innerHeight);
+    const onScreen = visBottom - visTop > 0;
+    const viewH = onScreen ? visBottom - visTop : scrollEl.clientHeight;
+    const shift = onScreen ? visTop - rect.top : 0;
+    const maxScroll = scrollEl.scrollHeight - scrollEl.clientHeight;
+    const elTop = rect.top + shift;
     // AnsiLove tiles tall art across MANY canvases (per-canvas height cap), so
     // the row height is total-art-height / total-lines, summed over all tiles —
     // not the first tile's height.
