@@ -314,6 +314,7 @@ export default function LogoMinimap({ containerRef, preRef, entries, spacers, fg
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0) return; // left button only
     draggingRef.current = true;
     movedRef.current = false;
     downYRef.current = e.clientY;
@@ -323,11 +324,10 @@ export default function LogoMinimap({ containerRef, preRef, entries, spacers, fg
   };
   const onPointerMove = (e: React.PointerEvent) => {
     setFocusFromPointer(e.clientY);
-    // Hover-to-scrub: moving over the minimap scrolls the colly live.
-    if (draggingRef.current && !movedRef.current && Math.abs(e.clientY - downYRef.current) > 3) {
-      movedRef.current = true;
-    }
-    scrollToPointer(e.clientY, false);
+    // Hover only highlights; scrolling needs the left button held (drag-to-scrub).
+    if (!draggingRef.current) return;
+    if (!movedRef.current && Math.abs(e.clientY - downYRef.current) > 3) movedRef.current = true;
+    if (movedRef.current) scrollToPointer(e.clientY, false);
   };
   const endDrag = (e: React.PointerEvent) => {
     if (draggingRef.current && !movedRef.current) scrollToPointer(e.clientY, true); // click -> eased
