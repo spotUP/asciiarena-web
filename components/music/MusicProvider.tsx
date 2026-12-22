@@ -72,12 +72,9 @@ export default function MusicProvider({ children }: { children: React.ReactNode 
       await player.resume();
       const buffer = await downloadModlandFile(file.full_path);
       const tfmx = await downloadTFMXCompanion(file.full_path);
-      if (tfmx) await player.addCompanionFile(tfmx.filename, tfmx.buffer);
-      for (const c of await downloadUADECompanions(file.full_path, buffer)) {
-        await player.addCompanionFile(c.filename, c.buffer);
-      }
+      const companions = [...(tfmx ? [tfmx] : []), ...(await downloadUADECompanions(file.full_path, buffer))];
       if (seq !== loadSeq.current) return false; // superseded by a newer request
-      await player.load(buffer, file.filename); // throws if UADE can't play it
+      await player.load(buffer, file.filename, companions); // throws if UADE can't play it
       player.setLooping(true);
       player.play();
       if (seq !== loadSeq.current) return false;
@@ -88,6 +85,7 @@ export default function MusicProvider({ children }: { children: React.ReactNode 
       // Rate limiting is fatal for this attempt — propagate so callers stop
       // retrying (and hammering the shared upstream) and show a clear message.
       if (e instanceof Error && /rate limit/i.test(e.message)) throw e;
+      console.warn("[music] could not play", file.full_path, e);
       return false;
     }
   }, []);

@@ -52,6 +52,7 @@ export const UADE_RANDOM_DENY = new Set([
   "multitracker", "composer 669", "ultratracker", "openmpt mptm", "farandole composer",
   "digital tracker dtm", "digital tracker mod", "graoumf tracker", "graoumf tracker 2",
   "tcb tracker",
+  "hvsc", // C64 SID: UADE has no SID player
 ]);
 
 // Small reliable fallback pool, used only if the per-format counts can't be

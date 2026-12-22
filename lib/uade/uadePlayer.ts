@@ -15,10 +15,16 @@ export interface UadeTrackMeta {
 
 type SongEndCb = () => void;
 
-// The DEViLBOX transform that makes the Emscripten glue runnable inside the
-// worklet with an injected wasm binary.
-function uadeTransform(code: string): string {
+export interface UadeCompanion { filename: string; buffer: ArrayBuffer }
+
+// The DEViLBOX transform (src/engine/uade/uadeGlue.ts) that makes the Emscripten
+// glue runnable inside the worklet with an injected wasm binary. The build is
+// -sENVIRONMENT=worker and asserts a worker scope, which an AudioWorklet is not,
+// so the environment detection is pinned to worker.
+export function uadeTransform(code: string): string {
   return code
+    .replace(/((?:var |,)ENVIRONMENT_IS_(WEB|WORKER|NODE)\s*=\s*)[^;,\n]+/g, (_m, lhs: string, which: string) => lhs + (which === "WORKER" ? "true" : "false"))
+    .replace(/typeof process\s*!==?\s*"undefined"\s*&&\s*!process\.versions\?\.bun/g, "false")
     .replace(/import\.meta\.url/g, "'.'")
     .replace(/export\s+default\s+\w+;?/g, "")
     .replace(/var\s+wasmBinary;/, 'var wasmBinary = Module["wasmBinary"];');
@@ -118,24 +124,22 @@ class UadePlayer {
     await this.ctx?.resume();
   }
 
-  /** Register a companion file (e.g. TFMX smpl.*) before load(). */
-  async addCompanionFile(filename: string, data: ArrayBuffer): Promise<void> {
+  /**
+   * Load a module for playback only (skips the heavy pattern scan). The
+   * companions (e.g. TFMX smpl.*) travel with the load and replace whatever the
+   * previous load left in the worklet.
+   */
+  async load(data: ArrayBuffer, filenameHint: string, companions: UadeCompanion[] = [], subsong = 0): Promise<UadeTrackMeta> {
     await this.init();
     const buf = data.slice(0);
-    this.node!.port.postMessage({ type: "addCompanionFile", filename, buffer: buf }, [buf]);
-  }
-
-  /** Load a module for playback only (skips the heavy pattern scan). */
-  async load(data: ArrayBuffer, filenameHint: string, subsong = 0): Promise<UadeTrackMeta> {
-    await this.init();
-    const buf = data.slice(0);
+    const list = companions.map((c) => ({ filename: c.filename, buffer: c.buffer.slice(0) }));
     const loaded = new Promise<UadeTrackMeta>((resolve, reject) => {
       this.resolveLoad = resolve;
       this.rejectLoad = reject;
     });
     this.node!.port.postMessage(
-      { type: "load", buffer: buf, filenameHint, skipScan: true, subsong },
-      [buf],
+      { type: "load", buffer: buf, filenameHint, skipScan: true, subsong, companions: list },
+      [buf, ...list.map((c) => c.buffer)],
     );
     return loaded;
   }

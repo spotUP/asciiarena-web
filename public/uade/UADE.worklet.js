@@ -12,6 +12,7 @@
  *   { type: 'pause' }
  *   { type: 'setSubsong', index: number }
  *   { type: 'setLooping', value: boolean }
+ *   { type: 'setRate', rate: number }           — varispeed, song frames per output frame, 0.001..4
  *   { type: 'dispose' }
  *
  * Messages sent to main thread:
@@ -21,6 +22,13 @@
  *   { type: 'songEnd' }                          — Song playback finished
  *   { type: 'position', subsong, position }      — Periodic position update
  */
+
+/** Longest a subsong scan may hold the audio thread, wall-clock. */
+const SCAN_WALL_MS = 15000;
+const QUANTUM = 128;
+// Varispeed (setRate): the fastest rate, and the song frames one quantum reads at it (plus the 2 held frames).
+const VS_MAX_RATE = 4;
+const VS_SRC_MAX = QUANTUM * VS_MAX_RATE + 3;
 
 class UADEProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -32,8 +40,13 @@ class UADEProcessor extends AudioWorkletProcessor {
     this._paused = false;
     this._lastData = null;       // Last loaded file bytes (for subsong re-scan)
     this._lastHint = '';
+    this._seekFrame = 0;         // Output frames to fast-forward on the next play (seek)
     this._currentSubsong = 0;    // Last requested subsong index (preserved across reloads)
     this._companionFiles = new Map();  // filename → Uint8Array, survives WASM reinit
+    this._pendingCompanions = new Set(); // companions sent since the last load: they belong to the NEXT song
+    this._songFiles = new Set();         // /uade-relative paths written for the loaded song (module + companions)
+    this._songBasename = null;           // module file name of the loaded song
+    this._stderrTail = [];             // last UADE stderr lines, reported with a refused load
 
     // Float32 output buffers allocated in WASM heap
     this._outL = null;
@@ -48,6 +61,14 @@ class UADEProcessor extends AudioWorkletProcessor {
     this._liveTickDrainBuf = null;     // WASM-heap buffer for draining (allocated once)
     this._lastTickDrain = 0;           // currentTime of last drain
 
+    // The row preview's clip player (worklets/row-clip.js): a grid row rendered elsewhere, sounded while no song plays.
+    this.clip = globalThis.DevilboxRowClip ? new globalThis.DevilboxRowClip(this.port, sampleRate) : null;
+    this._clipPeaks = [];
+    this._clipQuanta = 0;
+
+    this._rate = 1;   // varispeed, song frames per output frame (setRate)
+    this._vs = null;  // its resampler state while the rate is not 1 (_renderVarispeed)
+
     this.port.onmessage = (event) => this._handleMessage(event.data);
   }
 
@@ -57,8 +78,19 @@ class UADEProcessor extends AudioWorkletProcessor {
         await this._init(data.sampleRate, data.wasmBinary, data.jsCode);
         break;
 
+      case 'playRowClip':
+        // The song playing already sounds the grid: a clip would double it (plan D1).
+        if (this.clip && !(this._playing && !this._paused) && data.clip) { this._clipPeaks = []; this.clip.play(data.clip); }
+        break;
+
       case 'load':
-        await this._load(data.buffer, data.filenameHint, data.subsong || 0, data.skipScan || false, data.scanTimeoutSec);
+        this._dropHeld();
+        if (this.clip) this.clip.drop();
+        this._stream?.discontinue(); // a new song is a new stream
+        // The call owns the companion set: what it carries replaces whatever the
+        // previous load left behind (nothing is written out of band).
+        this._replaceCompanions(data.companions || []);
+        await this._load(data.buffer, data.filenameHint, data.subsong || 0, data.skipScan || false, data.scanTimeoutSec, data.pinSubsong === true);
         break;
 
       case 'reinit':
@@ -99,11 +131,9 @@ class UADEProcessor extends AudioWorkletProcessor {
         }
         break;
 
-      case 'addCompanionFile':
-        this._addCompanionFile(data.filename, data.buffer);
-        break;
-
       case 'play':
+        this._dropHeld();
+        if (this.clip) this.clip.drop();
         // If the song was stopped (or ended), reload it from _lastData before playing.
         // _uade_wasm_stop() tears down the WASM player state; just setting _playing=true
         // would cause _uade_wasm_render() to return 0 (ended) immediately → silence.
@@ -128,11 +158,23 @@ class UADEProcessor extends AudioWorkletProcessor {
             break;
           }
         }
+        // Start-at-position: run the emulation to the asked frame silently (after any reload, which restarts the song).
+        if (this._seekFrame > 0 && this._wasm && this._ready) {
+          this._wasm._uade_wasm_skip_frames(this._seekFrame);
+        }
+        this._seekFrame = 0;
         this._playing = true;
         this._paused = false;
         break;
 
+      case 'seek':
+        // Held until the next 'play', which fast-forwards to it (a stopped song reloads on play and would undo a seek now).
+        this._seekFrame = Math.max(0, Math.floor(data.frame) || 0);
+        break;
+
       case 'stop':
+        this._dropHeld();
+        if (this.clip) this.clip.drop();
         if (this._wasm && this._ready) {
           this._wasm._uade_wasm_stop();
         }
@@ -145,7 +187,15 @@ class UADEProcessor extends AudioWorkletProcessor {
         this._paused = !this._paused;
         break;
 
+      case 'setRate': {
+        const r = Number(data.rate);
+        this._rate = Number.isFinite(r) ? Math.min(VS_MAX_RATE, Math.max(0.001, r)) : 1;
+        break;
+      }
+
       case 'setSubsong':
+        this._dropHeld();
+        if (this.clip) this.clip.drop();
         if (this._wasm && this._ready) {
           this._currentSubsong = data.index;
           this._wasm._uade_wasm_set_subsong(data.index);
@@ -159,6 +209,7 @@ class UADEProcessor extends AudioWorkletProcessor {
         break;
 
       case 'dispose':
+        if (this.clip) this.clip.drop();
         if (this._wasm && this._ready) {
           this._wasm._uade_wasm_cleanup();
         }
@@ -176,6 +227,10 @@ class UADEProcessor extends AudioWorkletProcessor {
 
       case 'isolateChannel':
         this._scanInstrumentIsolated(data.channelIndex, data.durationMs || 30000);
+        break;
+
+      case 'scanPaulaSamples':
+        this._scanPaulaSamples(data.requestId, data.durationMs || 20000);
         break;
 
       case 'setInstrumentSample': {
@@ -452,6 +507,7 @@ class UADEProcessor extends AudioWorkletProcessor {
         const { slotIndex, channelMask } = data;
         if (slotIndex >= 0 && slotIndex < 4) {
           this._isolationSlots[slotIndex] = { channelMask };
+          this._applyIsolationMask();
           this.port.postMessage({ type: 'isolationReady', slotIndex, channelMask });
         }
         break;
@@ -459,6 +515,7 @@ class UADEProcessor extends AudioWorkletProcessor {
       case 'removeIsolation': {
         if (data.slotIndex >= 0 && data.slotIndex < 4) {
           this._isolationSlots[data.slotIndex] = null;
+          this._applyIsolationMask();
         }
         break;
       }
@@ -501,18 +558,12 @@ class UADEProcessor extends AudioWorkletProcessor {
 
       case 'enableOsc':
         this._oscEnabled = true;
-        this._oscLastSendTime = 0;
-        // Allocate per-channel snapshot buffers (4 Paula channels, 256 samples each)
-        this._oscSnapshots = [
-          new Int16Array(256), new Int16Array(256),
-          new Int16Array(256), new Int16Array(256),
-        ];
-        this._oscWritePos = 0;
+        // Nothing was streamed while disabled: never join across that.
+        this._stream?.discontinue();
         break;
 
       case 'disableOsc':
         this._oscEnabled = false;
-        this._oscSnapshots = null;
         break;
 
       case 'enableLiveTickCapture': {
@@ -661,6 +712,11 @@ class UADEProcessor extends AudioWorkletProcessor {
         },
         printErr(text) {
           console.error('[UADE-stderr]', text);
+          // The worklet's console never reaches the page. Keep the tail so a
+          // refused load can SAY why — "ret=-1" alone reads as "this format
+          // does not work" when the truth is "load: file not found: smp.x".
+          self._stderrTail.push(String(text));
+          if (self._stderrTail.length > 60) self._stderrTail.shift();
         },
       };
       if (this._compiledModule) {
@@ -709,6 +765,10 @@ class UADEProcessor extends AudioWorkletProcessor {
       this._wasmBinary = wasmBinary; // Keep for reinit after load failure
       this._sampleRate = sampleRate || 44100;
       this._ready = true;
+      // A companion posted while the WASM was still initialising was cached
+      // and never written: nothing restored it on the FIRST init, only on a
+      // reinit. The player then asked for a file that was never there.
+      this._restoreCompanionFiles();
       this.port.postMessage({ type: 'initProgress', phase: 'ready', progress: 100 });
       this.port.postMessage({ type: 'ready' });
     } catch (err) {
@@ -727,10 +787,36 @@ class UADEProcessor extends AudioWorkletProcessor {
     }
   }
 
+  /**
+   * Make the companion set exactly `list` ([{filename, buffer}]): a companion
+   * of an earlier load that is not in it is unlinked from /uade and forgotten,
+   * the others are (re)written. Runs at the start of every load, so a song
+   * never inherits a partner file from the song before it.
+   */
+  _replaceCompanions(list) {
+    const names = new Set(list.map((c) => c.filename));
+    const fs = this._wasm && this._wasm.FS;
+    for (const name of [...this._companionFiles.keys()]) {
+      if (names.has(name)) continue;
+      this._companionFiles.delete(name);
+      this._songFiles.delete(name);
+      if (!fs) continue;
+      try { fs.unlink('/uade/' + name); } catch { /* already gone */ }
+      const dirs = name.split('/').slice(0, -1);
+      while (dirs.length) {
+        try { fs.rmdir('/uade/' + dirs.join('/')); } catch { break; }
+        dirs.pop();
+      }
+    }
+    this._pendingCompanions = new Set();
+    for (const c of list) this._addCompanionFile(c.filename, c.buffer);
+  }
+
   _addCompanionFile(filename, buffer) {
     // Always cache companion files so they survive WASM reinit
     const data = new Uint8Array(buffer);
     this._companionFiles.set(filename, data.slice(0));
+    this._pendingCompanions.add(filename);
 
     if (!this._wasm || !this._ready) {
       console.log('[UADE.worklet] addCompanionFile cached (WASM not ready yet): ' + filename);
@@ -783,6 +869,36 @@ class UADEProcessor extends AudioWorkletProcessor {
     }
   }
 
+  /**
+   * MEMFS keeps every file written to /uade until something unlinks it, so a
+   * jukebox session accumulated every module and companion ever loaded (and the
+   * companions were replayed into each fresh WASM instance). A load of a
+   * DIFFERENT song removes the previous song's module and companions; config
+   * files (ENV, uaerc, uade.conf, eagleplayer.conf, score, uadecore, players)
+   * are never tracked here, so they stay. Companions sent for the incoming
+   * song (before this load) are kept.
+   */
+  _purgePreviousSong(newBasename) {
+    const keep = new Set(this._pendingCompanions);
+    keep.add(newBasename);
+    const fs = this._wasm && this._wasm.FS;
+    for (const path of this._songFiles) {
+      if (keep.has(path)) continue;
+      try { if (fs) fs.unlink('/uade/' + path); } catch { /* already gone */ }
+      const dirs = path.split('/').slice(0, -1);
+      while (dirs.length && fs) {
+        try { fs.rmdir('/uade/' + dirs.join('/')); } catch { break; } // non-empty or gone
+        dirs.pop();
+      }
+    }
+    for (const name of [...this._companionFiles.keys()]) {
+      if (!this._pendingCompanions.has(name)) this._companionFiles.delete(name);
+    }
+    this._songFiles = new Set(keep);
+    this._songBasename = newBasename;
+    this._pendingCompanions = new Set();
+  }
+
   _loadIntoWasm(data, filenameHint) {
     // Strip directory components — UADE MEMFS only has /uade/ flat dir;
     // paths like "paranoimia/cust.paranoimia" cause "Cannot write to MEMFS".
@@ -815,7 +931,7 @@ class UADEProcessor extends AudioWorkletProcessor {
     }
   }
 
-  async _load(buffer, filenameHint, subsongIndex = 0, skipScan = false, scanTimeoutSec = undefined) {
+  async _load(buffer, filenameHint, subsongIndex = 0, skipScan = false, scanTimeoutSec = undefined, pinSubsong = false) {
     if (!this._wasm || !this._ready) {
       this.port.postMessage({ type: 'error', message: 'WASM not ready' });
       return;
@@ -912,16 +1028,36 @@ class UADEProcessor extends AudioWorkletProcessor {
       }
 
 
+      // Rolling, not reset per load: the "Companion file written" lines from
+      // the moments before the load are part of the story.
+      const newBasename = filenameHint.includes('/') ? filenameHint.split('/').pop() : filenameHint;
+      if (newBasename !== this._songBasename) this._purgePreviousSong(newBasename);
+      else {
+        // same song reloaded: its companions stay, and are tracked so a later purge unlinks them
+        for (const name of this._pendingCompanions) this._songFiles.add(name);
+        this._pendingCompanions.clear();
+      }
       let ret = this._loadIntoWasm(data, filenameHint);
       console.log('[UADE.worklet] _uade_wasm_load returned: ' + ret);
 
       if (ret !== 0) {
         this._lastLoadFailed = true;
         const abortInfo = this._lastAbortReason ? ' (abort: ' + this._lastAbortReason + ')' : '';
-        console.error('[UADE.worklet] _uade_wasm_load failed with ret=' + ret + abortInfo);
+        // The whole tail: the line that names the cause ("load: file not
+        // found: smp.x") is the FIRST thing the core says, and the protocol
+        // errors that follow the death are the last.
+        const stderrInfo = this._stderrTail.length ? ' | uade: ' + this._stderrTail.join(' / ') : '';
+        // What the player could have opened. A companion that was sent but
+        // is not in this list never reached the filesystem.
+        let dirInfo = '';
+        try {
+          const fs = this._wasm.FS;
+          if (fs && fs.readdir) dirInfo = ' | /uade: ' + fs.readdir('/uade').filter(n => n !== '.' && n !== '..' && n !== 'players').join(', ');
+        } catch (e) { dirInfo = ' | /uade: unreadable (' + (e && e.message) + ')'; }
+        console.error('[UADE.worklet] _uade_wasm_load failed with ret=' + ret + abortInfo + stderrInfo);
         this.port.postMessage({
           type: 'error',
-          message: 'UADE could not play: ' + filenameHint + ' (ret=' + ret + ')' + abortInfo
+          message: 'UADE could not play: ' + filenameHint + ' (ret=' + ret + ')' + abortInfo + stderrInfo + dirInfo
         });
         return;
       }
@@ -941,6 +1077,23 @@ class UADEProcessor extends AudioWorkletProcessor {
       const minSubsong = this._wasm._uade_wasm_get_subsong_min();
       const maxSubsong = this._wasm._uade_wasm_get_subsong_max();
       const subsongCount = this._wasm._uade_wasm_get_subsong_count();
+
+      // No subsong asked for and several on offer: start on the first one
+      // that is audible within a few seconds. Desire's batmanreturns.dsr
+      // opens on a subsong that is silent for 20 s while subsongs 2-10 sound
+      // at once, and was judged "Silent" (owner decision 2026-10-05).
+      // A pinned subsong is the one the grid shows (a parser decoded it):
+      // play exactly that one.
+      if (subsongIndex === 0 && subsongCount > 1 && !pinSubsong) {
+        const audible = this._firstAudibleSubsong(data, filenameHint, minSubsong, maxSubsong);
+        if (audible !== null && audible !== minSubsong) {
+          console.log('[UADE.worklet] Subsong ' + minSubsong + ' is silent at the start; starting on ' + audible);
+          subsongIndex = audible;
+        }
+        // The probe consumed the song state: load it afresh for the scan.
+        this._wasm._uade_wasm_stop();
+        this._loadIntoWasm(data, filenameHint);
+      }
 
       // Fast-scan the entire song to extract pattern data before playback.
       // skipScan=true is used for formats (e.g. compiled 68k replayers) where the
@@ -1073,7 +1226,9 @@ class UADEProcessor extends AudioWorkletProcessor {
         minSubsong,
         maxSubsong,
         subsongCount,
+        startSubsong: subsongIndex,
         scanData,
+        scanStats: this._lastScanStats ?? null,
       };
 
       // Include enhanced scan extras if available
@@ -1084,6 +1239,7 @@ class UADEProcessor extends AudioWorkletProcessor {
           bpm: scanResult.bpm,
           speed: scanResult.speed,
           firstTick: scanResult.firstTick ?? 0,
+          loopRows: scanResult.loopRows ?? 0,
           warnings: scanResult.warnings || [],
         };
       }
@@ -1118,6 +1274,46 @@ class UADEProcessor extends AudioWorkletProcessor {
    * Captures Paula channel state at regular row intervals (~5292 frames at 125BPM/speed 6).
    * Returns array of rows, each containing 4 channels of {period, volume, samplePtr}.
    */
+  /**
+   * The first subsong in [min, max] (at most 16 tried) whose first
+   * PROBE_SECONDS render audio, or null when none does. Reloads the module
+   * per subsong; the caller reloads once more afterwards.
+   */
+  _firstAudibleSubsong(data, filenameHint, minSubsong, maxSubsong) {
+    const PROBE_SECONDS = 3;
+    const THRESHOLD = 0.005;
+    const CHUNK = 1024;
+    const tmpL = this._wasm._malloc(CHUNK * 4);
+    const tmpR = this._wasm._malloc(CHUNK * 4);
+    try {
+      const last = Math.min(maxSubsong, minSubsong + 15);
+      for (let s = minSubsong; s <= last; s++) {
+        // A playing song must be stopped before UADE accepts a new load
+        // (same as the 'play' reload path).
+        this._wasm._uade_wasm_stop();
+        if (this._loadIntoWasm(data, filenameHint) !== 0) return null;
+        this._wasm._uade_wasm_set_looping(0);
+        if (s > 0) this._wasm._uade_wasm_set_subsong(s);
+        const maxFrames = (sampleRate || 44100) * PROBE_SECONDS;
+        for (let done = 0; done < maxFrames;) {
+          // The return value says whether the song is still playing (1), not
+          // how many frames were written: a full CHUNK was rendered.
+          const ret = this._wasm._uade_wasm_render(tmpL, tmpR, CHUNK);
+          if (ret <= 0) break;
+          const heap = new Float32Array(this._wasm.HEAPU8.buffer, tmpL, CHUNK);
+          for (let i = 0; i < CHUNK; i++) {
+            if (heap[i] > THRESHOLD || heap[i] < -THRESHOLD) return s;
+          }
+          done += CHUNK;
+        }
+      }
+      return null;
+    } finally {
+      this._wasm._free(tmpL);
+      this._wasm._free(tmpR);
+    }
+  }
+
   _scanSong(subsongIndex = 0, maxSeconds = 600) {
     // Try enhanced scan first; fall back to basic scan if new WASM exports aren't available
     if (typeof this._wasm._uade_wasm_get_channel_extended === 'function') {
@@ -1135,6 +1331,14 @@ class UADEProcessor extends AudioWorkletProcessor {
     const MAX_ROWS = 64 * 256; // 256 patterns max
     const MAX_SECONDS = maxSeconds;
     const maxFrames = (sampleRate || 44100) * MAX_SECONDS;
+    // Wall-clock guard: this loop runs ON THE AUDIO THREAD. A tune that never
+    // ends (Hippel 7V game music) ran the full 600 rendered seconds, which at
+    // WASM speed is minutes of a stalled load and dead audio — reported as
+    // "7V does not work" (2026-09-22). Rendered seconds budget the editor
+    // grid; wall-clock budgets what the listener feels.
+    const scanStartedAt = performance.now();
+    const deadline = scanStartedAt + SCAN_WALL_MS;
+    let stoppedBy = 'end';
 
     // Ensure channel snapshot buffer exists
     if (this._channelBuf === undefined) {
@@ -1153,9 +1357,9 @@ class UADEProcessor extends AudioWorkletProcessor {
 
     this._wasm._uade_wasm_set_looping(0);
 
-    while (rows.length < MAX_ROWS && totalFrames < maxFrames) {
+    while (rows.length < MAX_ROWS && totalFrames < maxFrames && performance.now() < deadline) {
       const ret = this._wasm._uade_wasm_render(tmpL, tmpR, CHUNK);
-      if (ret <= 0) break;
+      if (ret <= 0) { stoppedBy = 'end'; break; }
       totalFrames += ret;
       frameSinceRow += ret;
 
@@ -1191,7 +1395,25 @@ class UADEProcessor extends AudioWorkletProcessor {
     this._wasm._free(tmpL);
     this._wasm._free(tmpR);
 
+    // Why the scan stopped - the grid's size depends on it (ledger F7).
+    if (stoppedBy !== 'end') {
+      stoppedBy = rows.length >= MAX_ROWS ? 'rows' : totalFrames >= maxFrames ? 'seconds' : 'deadline';
+    }
+    this._lastScanStats = this._scanStats('basic', rows.length, totalFrames, scanStartedAt, stoppedBy);
     return rows;
+  }
+
+  /** Scan statistics for the main thread: how much was scanned and what ended it. */
+  _scanStats(mode, rowCount, totalFrames, startedAt, stoppedBy) {
+    const sr = sampleRate || 44100;
+    return {
+      mode,
+      rows: rowCount,
+      renderedSec: Math.round(totalFrames / sr * 10) / 10,
+      wallMs: Math.round(performance.now() - startedAt),
+      wallLimitMs: SCAN_WALL_MS,
+      stoppedBy, // 'end' | 'rows' | 'seconds' | 'deadline' | 'loop'
+    };
   }
 
   /**
@@ -1216,6 +1438,14 @@ class UADEProcessor extends AudioWorkletProcessor {
     const MAX_SECONDS = maxSeconds;
     const sr = sampleRate || 44100;
     const maxFrames = sr * MAX_SECONDS;
+    // Wall-clock guard: this loop runs ON THE AUDIO THREAD. A tune that never
+    // ends (Hippel 7V game music) ran the full 600 rendered seconds, which at
+    // WASM speed is minutes of a stalled load and dead audio — reported as
+    // "7V does not work" (2026-09-22). Rendered seconds budget the editor
+    // grid; wall-clock budgets what the listener feels.
+    const scanStartedAt = performance.now();
+    const deadline = scanStartedAt + SCAN_WALL_MS;
+    let stoppedBy = 'budget';
     const MAX_ROWS = 64 * 256;
 
     // Allocate WASM buffers
@@ -1245,9 +1475,9 @@ class UADEProcessor extends AudioWorkletProcessor {
     this._wasm._uade_wasm_set_looping(0);
 
     // Phase 1: Capture per-tick snapshots at high resolution
-    while (tickSnapshots.length < MAX_ROWS * 20 && totalFrames < maxFrames) {
+    while (tickSnapshots.length < MAX_ROWS * 20 && totalFrames < maxFrames && performance.now() < deadline) {
       const ret = this._wasm._uade_wasm_render(tmpL, tmpR, CHUNK);
-      if (ret <= 0) break;
+      if (ret <= 0) { stoppedBy = 'end'; break; }
       totalFrames += CHUNK;
 
       // Read extended channel state
@@ -1537,7 +1767,8 @@ class UADEProcessor extends AudioWorkletProcessor {
     const LOOP_WINDOW = 16;
     const LOOP_MIN_ROWS = 128; // Don't check until at least 2 patterns of data
     const _fpHistory = []; // Per-row fingerprint strings
-    const _seenWindows = new Set(); // Registered window keys
+    const _seenWindows = new Map(); // Registered window key -> row count when it ended
+    let loopRows = 0; // Rows of the loop the scan stopped on: the grid's last loopRows rows repeat from its end
 
     for (let i = 0; i < tickSnapshots.length && rows.length < MAX_ROWS; i++) {
       const tick = tickSnapshots[i];
@@ -1582,11 +1813,13 @@ class UADEProcessor extends AudioWorkletProcessor {
           const _windowKey = _fpHistory.slice(-LOOP_WINDOW).join('\n');
           if (_fpHistory.length > LOOP_MIN_ROWS && _seenWindows.has(_windowKey)) {
             // Detected a loop: this exact sequence of rows was seen before — stop scanning
+            stoppedBy = 'loop';
+            loopRows = _fpHistory.length - _seenWindows.get(_windowKey);
             break;
           }
           // Register the window ending one row earlier to avoid same-position false positives
           if (_fpHistory.length > LOOP_WINDOW) {
-            _seenWindows.add(_fpHistory.slice(-LOOP_WINDOW - 1, -1).join('\n'));
+            _seenWindows.set(_fpHistory.slice(-LOOP_WINDOW - 1, -1).join('\n'), _fpHistory.length - 1);
           }
         }
       }
@@ -1609,6 +1842,10 @@ class UADEProcessor extends AudioWorkletProcessor {
       };
     }
 
+    if (stoppedBy === 'budget') {
+      stoppedBy = tickSnapshots.length >= MAX_ROWS * 20 ? 'rows' : totalFrames >= maxFrames ? 'seconds' : 'deadline';
+    }
+    this._lastScanStats = this._scanStats('enhanced', rows.length, totalFrames, scanStartedAt, stoppedBy);
     return {
       rows, // Enhanced rows compatible with basic scan format
       samples,
@@ -1616,6 +1853,7 @@ class UADEProcessor extends AudioWorkletProcessor {
       bpm: detectedBPM,
       speed: detectedSpeed,
       firstTick: firstCiaATick,
+      loopRows,
       warnings,
       isEnhanced: true,
     };
@@ -1896,6 +2134,7 @@ class UADEProcessor extends AudioWorkletProcessor {
           bpm: scanResult.bpm,
           speed: scanResult.speed,
           firstTick: scanResult.firstTick ?? 0,
+          loopRows: scanResult.loopRows ?? 0,
           warnings: scanResult.warnings || [],
         },
       });
@@ -2001,6 +2240,171 @@ class UADEProcessor extends AudioWorkletProcessor {
       if (this._wasm) this._wasm._uade_wasm_mute_channels(0x0F);
       const msg = err instanceof Error ? err.message : String(err);
       this.port.postMessage({ type: 'instrumentIsolatedError', channelIndex, message: msg });
+    }
+  }
+
+  /**
+   * The samples a compiled player really plays: Paula DMA, read from register WRITES.
+   *
+   * The enhanced scan polls the channel registers once per render chunk, so a player that starts a note by
+   * writing (pointer, length) for the attack and, a moment later, (pointer, length) of the loop to follow
+   * it shows the loop only; the attack is seen by chance. The Paula write log has every write in order:
+   * a period write after a pointer write is a note start (the attack: pointer and length as written), the
+   * pointer/length written after it and before the next note start are what the DMA reloads at the end of
+   * the attack (the loop; a length of one word is "play once, then silence"). No write after the note
+   * start means the attack loops itself.
+   *
+   * Reloads from this._lastData, renders `durationMs`, reloads for playback. Posts
+   * { type: 'paulaSamples', requestId, samples: [{ voice, period, volume, firstChunk, count, attackPtr, attackLen,
+   * loopPtr, loopLen, pcm, loopStart, loopLength }] } where pcm is the attack bytes followed by the loop bytes when
+   * the loop lies outside the attack (loopStart / loopLength are byte offsets into pcm; loopLength 0 = play once),
+   * or { type: 'paulaSamplesError', requestId, message }.
+   */
+  _scanPaulaSamples(requestId, durationMs) {
+    const fail = (message) => this.port.postMessage({ type: 'paulaSamplesError', requestId, message });
+    const w = this._wasm;
+    if (!w || !this._ready) return fail('WASM not ready');
+    if (!this._lastData || !this._lastHint) return fail('No file loaded');
+    if (!w._uade_wasm_enable_paula_log || !w._uade_wasm_get_paula_log) return fail('Paula log not in this WASM build');
+    const MAX_BYTES = 131072;
+    const LOG_MAX = 512;
+    let tmpL = 0, tmpR = 0, logPtr = 0, memBuf = 0;
+    try {
+      w._uade_wasm_stop();
+      w._uade_wasm_enable_paula_log(1);
+      const ret = this._loadIntoWasm(this._lastData, this._lastHint);
+      if (ret !== 0) { w._uade_wasm_enable_paula_log(0); return fail('Reload failed (ret=' + ret + ')'); }
+      // Scan the tune the load started, not the file's default subsong (which may be silent or end at once).
+      if (this._currentSubsong > 0) w._uade_wasm_set_subsong(this._currentSubsong);
+      const sr = sampleRate || 44100;
+      const CHUNK = Math.max(64, Math.round(sr / 100)); // 10 ms
+      const chunks = Math.ceil(durationMs / 10);
+      tmpL = w._malloc(CHUNK * 4);
+      tmpR = w._malloc(CHUNK * 4);
+      logPtr = w._malloc(LOG_MAX * 12);
+      memBuf = w._malloc(MAX_BYTES);
+      w._uade_wasm_set_looping(0);
+
+      const read = (addr, bytes) => {
+        const n = Math.min(Math.max(0, bytes), MAX_BYTES);
+        if (n === 0) return new Uint8Array(0);
+        w._uade_wasm_read_memory(addr, memBuf, n);
+        return new Uint8Array(w.HEAPU8.buffer, memBuf, n).slice();
+      };
+      const voices = [0, 1, 2, 3].map(() => ({ lch: 0, lcl: 0, len: 0, vol: 0, perPtr: -1, perLen: -1, cur: null }));
+      const shapes = new Map();
+      // Which writes make a note start: a period write after the (pointer, length) pair CHANGED since the last
+      // period write (a vibrato or slide writes the period again with the same pair). The pair that changes
+      // again within LOOP_WINDOW chunks of the note start is what the DMA reloads at the end of the attack
+      // (the last one written wins); a pair that changes later is the next note.
+      const LOOP_WINDOW = 4;
+      // The channel volume over the first VOL_CHUNKS chunks (10 ms each) of a note. A player with a per-tick
+      // envelope (Jeroen Tel's ADSR: attack step, peak, decay to sustain) writes AUDxVOL every tick, so the
+      // level of the note is this trajectory; `volume` alone is the step the note started on.
+      const VOL_CHUNKS = 16;
+      const settle = (v) => {
+        const c = v.cur;
+        if (!c || c.settled) return;
+        c.settled = true;
+        const attack = read(c.attackPtr, c.attackLen * 2);
+        if (attack.length === 0) return;
+        let pcm = attack, loopStart = 0, loopLength = 0;
+        if (c.loopPtr === null) {
+          loopLength = attack.length; // never rewritten: the DMA loops the attack
+        } else if (c.loopLen > 1) {
+          const rel = c.loopPtr - c.attackPtr;
+          if (rel >= 0 && rel + c.loopLen * 2 <= attack.length) { loopStart = rel; loopLength = c.loopLen * 2; }
+          else {
+            const loop = read(c.loopPtr, c.loopLen * 2);
+            pcm = new Uint8Array(attack.length + loop.length);
+            pcm.set(attack, 0); pcm.set(loop, attack.length);
+            loopStart = attack.length; loopLength = loop.length;
+          }
+        }
+        const key = c.attackPtr + ':' + c.attackLen + ':' + (c.loopPtr === null ? 'self' : c.loopPtr + ':' + c.loopLen);
+        let sh = shapes.get(key);
+        if (!sh) {
+          sh = { voice: c.voice, period: c.period, volume: c.volume, volumes: c.volumes, firstChunk: c.chunk, count: 0, attackPtr: c.attackPtr, attackLen: c.attackLen,
+            loopPtr: c.loopPtr, loopLen: c.loopLen, pcm, loopStart, loopLength };
+          shapes.set(key, sh);
+        }
+        sh.count++;
+        // a sample first started silent (a player's start-up) takes the volume, and its trajectory, of its first audible start
+        if (!sh.volume && c.volume) { sh.volume = c.volume; sh.volumes = c.volumes; }
+      };
+
+      for (let k = 0; k < chunks; k++) {
+        const r = w._uade_wasm_render(tmpL, tmpR, CHUNK);
+        if (r <= 0) break;
+        const n = w._uade_wasm_get_paula_log(logPtr, LOG_MAX);
+        const raw = new Uint32Array(w.HEAPU8.buffer, logPtr, n * 3);
+        for (let i = 0; i < n; i++) {
+          const w0 = raw[i * 3];
+          const ch = w0 >>> 24, reg = (w0 >>> 16) & 0xff, val = w0 & 0xffff;
+          if (ch > 3) continue;
+          const v = voices[ch];
+          if (reg <= 2) {
+            if (reg === 0) v.lch = val; else if (reg === 1) v.lcl = val; else v.len = val;
+            // A player may write the loop pair right after the period, with no period write after it (Mark Cooksey):
+            // a pair that differs from the attack, written inside the loop window of a note's start, is its loop.
+            const c = v.cur;
+            if (c && !c.settled && k - c.chunk <= LOOP_WINDOW) {
+              const p = (((v.lch << 16) | v.lcl) & ~1) >>> 0;
+              if (p !== c.attackPtr || v.len !== c.attackLen) { c.loopPtr = p; c.loopLen = v.len; }
+            }
+          }
+          else if (reg === 4) {
+            v.vol = val;
+            // the channel volume the note settles at: the last write within the loop window of its start
+            if (v.cur && !v.cur.settled && k - v.cur.chunk <= LOOP_WINDOW) v.cur.volume = Math.min(64, val);
+            if (v.cur && k - v.cur.chunk < VOL_CHUNKS) v.cur.volumes[k - v.cur.chunk] = Math.min(64, val);
+          } else if (reg === 3 && val >= 60 && val <= 7000) {
+            // the hardware ignores bit 0 of the pointer (words)
+            const ptr = (((v.lch << 16) | v.lcl) & ~1) >>> 0;
+            if (ptr === v.perPtr && v.len === v.perLen) continue; // the same pair: a period update
+            v.perPtr = ptr; v.perLen = v.len;
+            const c = v.cur;
+            if (c && k - c.chunk <= LOOP_WINDOW && !c.settled) {
+              c.loopPtr = ptr; c.loopLen = v.len;
+              continue;
+            }
+            settle(v);
+            // one word is a silent stub (UADE's idle buffer at start-up, a player's "off"), not a sample
+            if (v.len <= 1) { v.cur = null; continue; }
+            v.cur = { voice: ch, period: val, volume: Math.min(64, v.vol), volumes: [Math.min(64, v.vol)], chunk: k, attackPtr: ptr, attackLen: v.len, loopPtr: null, loopLen: 0, settled: false };
+          }
+        }
+        // the loop window is over: read the bytes now (a player may rewrite its waveform memory later)
+        for (const v of voices) if (v.cur && !v.cur.settled && k - v.cur.chunk > LOOP_WINDOW) settle(v);
+      }
+      for (const v of voices) settle(v);
+
+      w._free(tmpL); w._free(tmpR); w._free(logPtr); w._free(memBuf);
+      tmpL = tmpR = logPtr = memBuf = 0;
+      w._uade_wasm_enable_paula_log(0);
+      // Reload for normal playback
+      w._uade_wasm_stop();
+      const ret2 = this._loadIntoWasm(this._lastData, this._lastHint);
+      if (ret2 !== 0) console.warn('[UADE.worklet] Post-paula-scan reload failed (ret=' + ret2 + ')');
+      else if (this._currentSubsong > 0) w._uade_wasm_set_subsong(this._currentSubsong);
+      this._playing = false;
+
+      // A shape whose channel volume was never above 0 is not heard (UADE's own idle buffer at start-up is one).
+      const samples = [...shapes.values()].filter((x) => x.volume > 0).sort((a, b) => b.count - a.count);
+      const transfer = [];
+      const out = samples.map((s2) => {
+        const buf = s2.pcm.buffer.slice(s2.pcm.byteOffset, s2.pcm.byteOffset + s2.pcm.byteLength);
+        transfer.push(buf);
+        // a chunk with no volume write keeps the volume of the chunk before it
+        const volumes = [];
+        for (let i = 0, cur = s2.volume; i < VOL_CHUNKS; i++) { if (s2.volumes[i] !== undefined) cur = s2.volumes[i]; volumes.push(cur); }
+        return { ...s2, volumes, pcm: buf };
+      });
+      this.port.postMessage({ type: 'paulaSamples', requestId, samples: out }, transfer);
+    } catch (err) {
+      for (const p of [tmpL, tmpR, logPtr, memBuf]) if (p) w._free(p);
+      try { w._uade_wasm_enable_paula_log(0); } catch (e) { /* ignore */ }
+      fail(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -2132,10 +2536,197 @@ class UADEProcessor extends AudioWorkletProcessor {
     return buffer;
   }
 
+  /**
+   * Take the channels of every isolation slot out of the C stereo mix (they
+   * stay in the per-channel capture, which feeds the slot outputs). Without
+   * it an isolated channel played twice: in output 0 and in its slot.
+   */
+  _applyIsolationMask() {
+    let mask = 0;
+    for (const slot of this._isolationSlots || []) if (slot) mask |= slot.channelMask;
+    if (this._wasm && this._wasm._uade_wasm_isolate_channels) this._wasm._uade_wasm_isolate_channels(mask & 0x0F);
+  }
+
+  /**
+   * Post the engine's clocks. tickCount is CIA-A Timer A (the enhanced scan's row
+   * clock); playerTickCount is CIA-A Timer B with its interrupt enabled, the timer
+   * the score runs every DTP_Interrupt player on - Timer A stays 0 for those, so a
+   * grid of player ticks follows playerTickCount. audioTime is the start of the
+   * block these counts were read after: when the main thread shows them it adds
+   * the output latency to get the moment they are heard.
+   */
+  _postPosition(audioTime, totalFrames) {
+    this.port.postMessage({
+      type: 'position',
+      tickCount: this._wasm._uade_wasm_get_tick_count(),
+      playerTickCount: this._wasm._uade_wasm_get_player_tick_count ? this._wasm._uade_wasm_get_player_tick_count() : 0,
+      totalFrames,
+      audioTime
+    });
+  }
+
+  /**
+   * One quantum to the outputs: the stereo mix, and - when `chans` (the four Paula channels, mono, `chFrames` real) is given -
+   * each channel to its dub send and isolation slot, and every sample to the scope stream. Playback and the row clip
+   * (worklets/row-clip.js) both come through here.
+   */
+  emit(outputs, outL, outR, left, right, frames, chans, chFrames) {
+    for (let i = 0; i < frames; i++) {
+      outL[i] = left[i];
+      if (outR !== outL) outR[i] = right[i];
+    }
+    if (!chans || chFrames <= 0) return;
+    const hasIsolation = this._isolationSlots && this._isolationSlots.some(s => s !== null);
+    const hasDub = this._dubChannelEnabled && this._dubChannelEnabled.some(Boolean);
+    // DUB_OUTPUT_BASE matches ChannelRoutedEffects.ts (= 1 + MAX_ISOLATION_SLOTS)
+    const DUB_OUTPUT_BASE = 5;
+
+    // Route to dub-send outputs - one output per Paula channel. Mono-
+    // mixed into both stereo sides (the tap is downstream and the
+    // channel's dub send is a mono path through the DubBus anyway).
+    if (hasDub) {
+      for (let ch = 0; ch < 4; ch++) {
+        if (!this._dubChannelEnabled[ch]) continue;
+        const slotOut = outputs[DUB_OUTPUT_BASE + ch];
+        if (!slotOut || slotOut.length === 0) continue;
+        const sL = slotOut[0];
+        const sR = slotOut[1] || slotOut[0];
+        const c = chans[ch];
+        for (let i = 0; i < chFrames; i++) {
+          const sample = c[i];
+          sL[i] = sample;
+          if (sR !== sL) sR[i] = sample;
+        }
+      }
+    }
+
+    // Route to isolation slot outputs
+    if (hasIsolation) {
+      for (let s = 0; s < 4; s++) {
+        const slot = this._isolationSlots[s];
+        if (!slot) continue;
+        const slotOut = outputs[s + 1];
+        if (!slotOut || slotOut.length === 0) continue;
+        const sL = slotOut[0];
+        const sR = slotOut[1] || slotOut[0];
+        sL.fill(0);
+        sR.fill(0);
+        // Mix channels in this slot's mask to stereo using Amiga panning
+        // Paula: ch0+ch3 = left, ch1+ch2 = right
+        for (let ch = 0; ch < 4; ch++) {
+          if (!(slot.channelMask & (1 << ch))) continue;
+          const isLeft = (ch === 0 || ch === 3);
+          const c = chans[ch];
+          for (let i = 0; i < chFrames; i++) {
+            if (isLeft) sL[i] += c[i]; else sR[i] += c[i];
+          }
+        }
+      }
+    }
+
+    // Every sample of the 4 Paula channels, for the oscilloscopes and
+    // the per-channel role classifiers (worklets/channel-stream.js).
+    if (this._oscEnabled && globalThis.DevilboxChannelStream) {
+      this._stream ||= new globalThis.DevilboxChannelStream(this.port, sampleRate, 1024, 0.5) /* Paula voices at mix level, 0.5 full scale */;
+      this._stream.write(4, chFrames, (ch, i) => chans[ch][i]);
+    }
+  }
+
+  /**
+   * The next quantum of the sounding row clip through emit(): the clip's four voices are the channel capture, its peaks go
+   * out as the channel meter levels. A muted voice is silent in the clip already (the mute is applied where it was rendered).
+   */
+  processClip(outputs) {
+    const outL = outputs[0][0];
+    const outR = outputs[0][1] || outputs[0][0];
+    const q = this.clip.pull(Math.min(outL.length, 128));
+    if (!q) return;
+    const n = q.n;
+    this._clipL = this._clipL && this._clipL.length >= n ? this._clipL : new Float32Array(128);
+    this._clipR = this._clipR && this._clipR.length >= n ? this._clipR : new Float32Array(128);
+    for (let i = 0; i < n; i++) { this._clipL[i] = q.stereo[i * 2]; this._clipR[i] = q.stereo[i * 2 + 1]; }
+    for (let i = n; i < outL.length; i++) { outL[i] = 0; if (outR !== outL) outR[i] = 0; }
+    this.emit(outputs, outL, outR, this._clipL, this._clipR, n, q.voices.length === 4 ? q.voices : null, n);
+    for (let v = 0; v < 4; v++) {
+      const b = q.voices[v];
+      if (!b) continue;
+      let peak = this._clipPeaks[v] || 0;
+      for (let i = 0; i < n; i++) { const a = Math.abs(b[i]); if (a > peak) peak = a; }
+      this._clipPeaks[v] = peak;
+    }
+    // Meter levels at the playback cadence (~20 Hz), and once more when the clip ends.
+    if ((++this._clipQuanta % 8) === 0 || !this.clip.active) {
+      this.port.postMessage({ type: 'chLevels', levels: Float32Array.from([0, 1, 2, 3].map(v => this._clipPeaks[v] || 0)), noteStarts: null, audioTime: currentTime });
+      this._clipPeaks = [];
+    }
+    // The clip is its own stretch of audio: its scope samples go out now and are not joined to what follows.
+    if (!this.clip.active && this._stream) { this._stream.flush(); this._stream.discontinue(); }
+  }
+
+  /** A jump (play, stop, load, subsong): the frames the varispeed held belong to the old place. */
+  _dropHeld() {
+    if (this._vs) { this._vs.held = 0; this._vs.frac = 0; }
+  }
+
+  /**
+   * Varispeed (setRate): n output frames from n * rate song frames, linear interpolation, into _vs.out (L, R, then the
+   * 4 Paula channels when perChannel). `held` frames rendered past the read point (at most 2) carry to the next quantum
+   * with the fractional position `frac`. Returns _uade_wasm_render's result (1 = played, 0 = ended, < 0 = error).
+   */
+  _renderVarispeed(n, perChannel) {
+    const rate = this._rate;
+    const w = this._wasm;
+    const vs = this._vs ||= {
+      frac: 0, held: 0,
+      src: Array.from({ length: 6 }, () => new Float32Array(VS_SRC_MAX)),
+      out: Array.from({ length: 6 }, () => new Float32Array(QUANTUM)),
+    };
+    const end = vs.frac + n * rate;
+    const need = Math.max(Math.floor(vs.frac + (n - 1) * rate) + 1, Math.floor(end)) + 1;
+    let avail = vs.held;
+    while (avail < need) {
+      const c = Math.min(QUANTUM, need - avail);
+      const ret = w._uade_wasm_render(this._ptrL, this._ptrR, c);
+      if (ret <= 0) { this._dropHeld(); return ret; }
+      const heap = w.HEAPF32.buffer;
+      vs.src[0].set(new Float32Array(heap, this._ptrL, c), avail);
+      vs.src[1].set(new Float32Array(heap, this._ptrR, c), avail);
+      if (perChannel) {
+        const got = w._uade_wasm_read_channel_samples && this._chPtrs
+          ? Math.max(0, w._uade_wasm_read_channel_samples(this._chPtrs[0], this._chPtrs[1], this._chPtrs[2], this._chPtrs[3], c)) : 0;
+        for (let ch = 0; ch < 4; ch++) {
+          const d = vs.src[2 + ch];
+          if (got > 0) d.set(new Float32Array(w.HEAPF32.buffer, this._chPtrs[ch], got), avail);
+          d.fill(0, avail + got, avail + c);
+        }
+      }
+      avail += c;
+    }
+    const lanes = perChannel ? 6 : 2;
+    for (let i = 0; i < n; i++) {
+      const t = vs.frac + i * rate;
+      const j = Math.floor(t);
+      const k = j + 1 < avail ? j + 1 : j;
+      const f = t - j;
+      for (let l = 0; l < lanes; l++) { const b = vs.src[l]; vs.out[l][i] = b[j] + (b[k] - b[j]) * f; }
+    }
+    const adv = Math.min(Math.floor(end), avail);
+    vs.held = avail - adv;
+    vs.frac = end - Math.floor(end);
+    for (const b of vs.src) b.copyWithin(0, adv, avail);
+    return 1;
+  }
+
   process(_inputs, outputs) {
     const outL = outputs[0][0];
     const outR = outputs[0][1] || outputs[0][0];  // Mono fallback
     const frames = outL.length;  // Usually 128
+
+    // A row clip sounds while the song does not: the song playing already is the grid (plan D1).
+    if (!(this._playing && !this._paused) && this.clip && this.clip.active) {
+      this.processClip(outputs);
+      return true;
+    }
 
     if (!this._ready || !this._playing || this._paused || !this._wasm) {
       // Silence
@@ -2147,7 +2738,16 @@ class UADEProcessor extends AudioWorkletProcessor {
     try {
       // Render audio into WASM-allocated float32 buffers
       this._hasRendered = true;
-      const ret = this._wasm._uade_wasm_render(this._ptrL, this._ptrR, frames);
+      // Per-channel audio (isolation + dub + oscilloscope): the capture is read only while something routes it.
+      const hasIsolation = this._isolationSlots && this._isolationSlots.some(s => s !== null);
+      const hasDub = this._dubChannelEnabled && this._dubChannelEnabled.some(Boolean);
+      const needsPerChannel = hasIsolation || hasDub || this._oscEnabled;
+      // Varispeed until the rate is back at exactly 1; then the song renders straight to the output again (the frames
+      // the resampler held, at most 2, are dropped).
+      if (this._rate === 1) this._vs = null;
+      const ret = this._rate !== 1
+        ? this._renderVarispeed(frames, needsPerChannel)
+        : this._wasm._uade_wasm_render(this._ptrL, this._ptrR, frames);
 
       if (ret === 0) {
         // Song ended — mark needsReload so play() reloads from beginning
@@ -2166,108 +2766,24 @@ class UADEProcessor extends AudioWorkletProcessor {
         return true;
       }
 
-      // Copy float32 from WASM heap to Web Audio output buffers
-      const heapF32 = this._wasm.HEAPF32;
-      const baseL = this._ptrL >> 2;  // Convert byte offset to float32 index
-      const baseR = this._ptrR >> 2;
-
-      for (let i = 0; i < frames; i++) {
-        outL[i] = heapF32[baseL + i];
-        if (outR !== outL) outR[i] = heapF32[baseR + i];
-      }
-
-      // --- Per-channel audio capture (isolation + dub + oscilloscope) ---
-      const hasIsolation = this._isolationSlots && this._isolationSlots.some(s => s !== null);
-      const hasDub = this._dubChannelEnabled && this._dubChannelEnabled.some(Boolean);
-      const needsPerChannel = hasIsolation || hasDub || this._oscEnabled;
-      // DUB_OUTPUT_BASE matches ChannelRoutedEffects.ts (= 1 + MAX_ISOLATION_SLOTS)
-      const DUB_OUTPUT_BASE = 5;
-      if (needsPerChannel && this._wasm._uade_wasm_read_channel_samples && this._chPtrs) {
+      let chans = null;
+      let chFrames = 0;
+      const vs = this._vs;
+      if (vs && needsPerChannel) {
+        chans = vs.out.slice(2, 6);
+        chFrames = frames;
+      } else if (needsPerChannel && this._wasm._uade_wasm_read_channel_samples && this._chPtrs) {
         // Read per-channel audio captured during the render pass
-        const chFrames = this._wasm._uade_wasm_read_channel_samples(
+        chFrames = this._wasm._uade_wasm_read_channel_samples(
           this._chPtrs[0], this._chPtrs[1], this._chPtrs[2], this._chPtrs[3], frames
         );
-        if (chFrames > 0) {
-          const chBases = this._chPtrs.map(p => p >> 2);
-
-          // Route to dub-send outputs — one output per Paula channel. Mono-
-          // mixed into both stereo sides (the tap is downstream and the
-          // channel's dub send is a mono path through the DubBus anyway).
-          if (hasDub) {
-            for (let ch = 0; ch < 4; ch++) {
-              if (!this._dubChannelEnabled[ch]) continue;
-              const slotOut = outputs[DUB_OUTPUT_BASE + ch];
-              if (!slotOut || slotOut.length === 0) continue;
-              const sL = slotOut[0];
-              const sR = slotOut[1] || slotOut[0];
-              const chBase = chBases[ch];
-              for (let i = 0; i < chFrames; i++) {
-                const sample = heapF32[chBase + i];
-                sL[i] = sample;
-                if (sR !== sL) sR[i] = sample;
-              }
-            }
-          }
-
-          // Route to isolation slot outputs
-          if (hasIsolation) {
-            for (let s = 0; s < 4; s++) {
-              const slot = this._isolationSlots[s];
-              if (!slot) continue;
-              const slotOut = outputs[s + 1];
-              if (!slotOut || slotOut.length === 0) continue;
-              const sL = slotOut[0];
-              const sR = slotOut[1] || slotOut[0];
-              sL.fill(0);
-              sR.fill(0);
-              // Mix channels in this slot's mask to stereo using Amiga panning
-              // Paula: ch0+ch3 = left, ch1+ch2 = right
-              for (let ch = 0; ch < 4; ch++) {
-                if (!(slot.channelMask & (1 << ch))) continue;
-                const isLeft = (ch === 0 || ch === 3);
-                const chBase = chBases[ch];
-                for (let i = 0; i < chFrames; i++) {
-                  const sample = heapF32[chBase + i];
-                  if (isLeft) sL[i] += sample; else sR[i] += sample;
-                }
-              }
-            }
-          }
-
-          // Capture per-channel oscilloscope snapshots
-          if (this._oscEnabled && this._oscSnapshots) {
-            for (let ch = 0; ch < 4; ch++) {
-              const chBase = chBases[ch];
-              const snap = this._oscSnapshots[ch];
-              let wp = this._oscWritePos;
-              for (let i = 0; i < chFrames; i++) {
-                // Convert float (-1..1) to Int16 (-32768..32767)
-                snap[wp] = Math.max(-32768, Math.min(32767, (heapF32[chBase + i] * 32767) | 0));
-                wp = (wp + 1) & 255; // wrap at 256
-              }
-              // Only update write pos after last channel (all channels use same write pos)
-              if (ch === 3) this._oscWritePos = wp;
-            }
-
-            // Send oscilloscope data at ~30fps
-            if (currentTime - this._oscLastSendTime > 0.033) {
-              this._oscLastSendTime = currentTime;
-              // Copy snapshots for transfer (reorder from write position for contiguous waveform)
-              const out = new Array(4);
-              for (let ch = 0; ch < 4; ch++) {
-                const snap = this._oscSnapshots[ch];
-                const wp = this._oscWritePos;
-                const copy = new Int16Array(256);
-                for (let i = 0; i < 256; i++) {
-                  copy[i] = snap[(wp + i) & 255];
-                }
-                out[ch] = copy;
-              }
-              this.port.postMessage({ type: 'oscData', channels: out }, out.map(a => a.buffer));
-            }
-          }
-        }
+        if (chFrames > 0) chans = this._chPtrs.map(p => new Float32Array(this._wasm.HEAPF32.buffer, p, frames));
       }
+      const heapF32 = this._wasm.HEAPF32;
+      this.emit(outputs, outL, outR,
+        vs ? vs.out[0] : new Float32Array(heapF32.buffer, this._ptrL, frames),
+        vs ? vs.out[1] : new Float32Array(heapF32.buffer, this._ptrR, frames),
+        frames, chans, chFrames);
 
       // Read Paula channel state for live pattern display (~20Hz)
       if (this._channelBuf === undefined) {
@@ -2279,6 +2795,19 @@ class UADEProcessor extends AudioWorkletProcessor {
       this._wasm._uade_wasm_get_channel_snapshot(this._channelBuf);
       const snap = new Uint32Array(this._wasm.HEAPU8.buffer, this._channelBuf, 16);
 
+      // The player's interrupt count moves at 50 Hz; a grid of player ticks is
+      // timed by the block it moves in, so post that block's position now. At the
+      // 20 Hz cadence alone a row change was reported up to 50 ms after the tick
+      // that started it and the playhead trailed the sound.
+      if (this._wasm._uade_wasm_get_player_tick_count) {
+        const playerTicks = this._wasm._uade_wasm_get_player_tick_count();
+        if (playerTicks !== this._lastPostedPlayerTick) {
+          this._lastPostedPlayerTick = playerTicks;
+          this._postPosition(currentTime, this._wasm._uade_wasm_get_total_frames());
+        }
+      }
+
+      let levelsDue = false;
       // Post at ~20Hz (every ~50ms), not every render call
       if (currentTime - this._lastChannelPost > 0.05) {
         const channels = [];
@@ -2302,22 +2831,38 @@ class UADEProcessor extends AudioWorkletProcessor {
           totalFrames
         });
 
-        // Post position update with CIA tick count for audio/visual sync
-        this.port.postMessage({
-          type: 'position',
-          tickCount: this._wasm._uade_wasm_get_tick_count(),
-          totalFrames,
-          audioTime: currentTime
-        });
-
-        // Post per-channel VU levels derived from Paula volume registers
-        const levels = new Float32Array(4);
-        for (let i = 0; i < 4; i++) {
-          levels[i] = channels[i].dma ? channels[i].volume / 64.0 : 0;
-        }
-        this.port.postMessage({ type: 'chLevels', levels });
+        // Position update with CIA tick counts (see _postPosition). Posted here at
+        // the 20 Hz channel cadence for the Timer A clock; a player-tick grid also gets
+        // one the block its count moves (below).
+        this._postPosition(currentTime, totalFrames);
 
         this._lastChannelPost = currentTime;
+        levelsDue = true;
+      }
+
+      // Channel meters: posted at the 20 Hz cadence and also the block a note
+      // starts in, so the meter feed can show each note when that block is heard.
+      // At 20 Hz alone a note reached the meters up to 50 ms (25 ms on average)
+      // after the block that started it, the lag the playhead had before it was
+      // posted per player tick. Levels come from the Paula volume registers.
+      let noteStarts = null;
+      if (this._wasm._uade_wasm_get_note_start_counts) {
+        if (this._noteStartBuf === undefined) this._noteStartBuf = this._wasm._malloc(16);
+        // Cumulative note starts per channel, counted by the core at each Paula
+        // register write (AUDxLCL, AUDxPER, AUDxVOL, DMACON), so a count moves in
+        // the block the note is written, not at the next player tick.
+        this._wasm._uade_wasm_get_note_start_counts(this._noteStartBuf);
+        noteStarts = Array.from(new Uint32Array(this._wasm.HEAPU8.buffer, this._noteStartBuf, 4));
+        const prev = this._lastPostedNoteStarts;
+        if (!prev || noteStarts.some((n, i) => n !== prev[i])) levelsDue = true;
+      }
+      if (levelsDue) {
+        const levels = new Float32Array(4);
+        for (let i = 0; i < 4; i++) {
+          levels[i] = snap[i * 4 + 2] ? snap[i * 4 + 1] / 64.0 : 0;
+        }
+        this.port.postMessage({ type: 'chLevels', levels, noteStarts, audioTime: currentTime });
+        this._lastPostedNoteStarts = noteStarts;
       }
 
       // Live tick capture: drain tick snapshot ring buffer every ~500ms
