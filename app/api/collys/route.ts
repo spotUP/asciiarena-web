@@ -6,7 +6,6 @@ import { auth } from "@/lib/auth";
 import {
   apiError,
   apiOk,
-  urlsafe,
   notifyDiscord,
   UPLOAD_WEBHOOK,
   safeSort,
@@ -305,7 +304,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   await broadcastActivityIfAllowed(uploaderId, "upload", { type: "upload", nick: uploaderNick, target: filename, targetUrl: `/release/${filename}`, timestamp: Math.floor(Date.now() / 1000) });
 
   // Discord notification
-  const releaseUrl = `https://asciiarena.se/release/${urlsafe(filename)}`;
+  // The release route takes the raw filename; urlsafe() slugs it into a 404.
+  const releaseUrl = `https://asciiarena.se/release/${encodeURIComponent(filename)}`;
   await notifyDiscord(
     UPLOAD_WEBHOOK,
     `A new ascii collection has just been uploaded to asciiarena.se by ${uploaderNick} named [${name}](${releaseUrl})`
