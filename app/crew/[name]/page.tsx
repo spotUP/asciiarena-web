@@ -12,10 +12,14 @@ import WatchingPip from "@/components/widgets/WatchingPip";
 import EntityLogosSection from "@/components/release/EntityLogosSection";
 import SceneLinksSection from "@/components/release/SceneLinksSection";
 import { logosForEntity } from "@/lib/collyLogoSearch";
+import { normalizeOrder } from "@/lib/sort-headers";
+import { type ReleaseSortKey } from "@/lib/release-sort";
+import ArtistReleases from "@/app/artist/[nick]/ArtistReleases";
 import { crewsWith } from "@/lib/sceneGraph";
 
 interface PageProps {
   params: Promise<{ name: string }>;
+  searchParams: Promise<{ sort_by?: string; order?: string }>;
 }
 
 interface ReleaseRow {
@@ -58,7 +62,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   };
 }
 
-export default async function CrewPage({ params }: PageProps) {
+export default async function CrewPage({ params, searchParams }: PageProps) {
   const { name: rawCrewurl } = await params;
   const crewurl = decodeParam(rawCrewurl);
 
@@ -110,6 +114,8 @@ export default async function CrewPage({ params }: PageProps) {
     : neededVotes > 0
       ? `Awaiting ${neededVotes} vote${neededVotes !== 1 ? "s" : ""}`
       : `${Number(crew.rating ?? 0).toFixed(1)} (${voteCount} votes)`;
+  const { sort_by: rawSortBy, order: rawOrder } = await searchParams;
+  const sortKey: ReleaseSortKey = rawSortBy === "name" || rawSortBy === "year" ? rawSortBy : "filename";
   const releases: ReleaseRow[] = releaseRows.map(r => ({
     colly_id: r.colly_id,
     filename: r.collys.filename,
@@ -211,28 +217,23 @@ export default async function CrewPage({ params }: PageProps) {
         </>
       )}
 
-      {/* Releases */}
-      <div className="row apt-1 apb-1">
-        <h2 className="bg-header">Releases</h2>
-      </div>
+      {/* Releases: same sortable table as the artist page, minus the Crew column. */}
       {releases.length > 0 ? (
-        releases.map((r) => (
-          <div key={r.colly_id} className="col-lg-12 d-flex justify-content-between pl-0">
-            <div className="col-lg-6 pl-0">
-              <ContentLink className="magenta" href={`/release/${r.filename}`}>
-                {r.filename}
-              </ContentLink>
-            </div>
-            <div className="col-lg-3 pl-0 lightgrey">
-              {r.name?.slice(0, 40) ?? ""}
-            </div>
-            <div className="col-lg-3 pl-0">
-              <span className="lightgrey">{r.year ?? "-"}</span>
-            </div>
-          </div>
-        ))
+        <ArtistReleases
+          rows={releases.map((r) => ({ ...r, crews: [], crew: null }))}
+          acronym=""
+          title="Releases"
+          showCrew={false}
+          initialSort={sortKey}
+          initialOrder={normalizeOrder(rawOrder)}
+        />
       ) : (
-        <div className="col-lg-12 pl-0 lightgrey">No releases found.</div>
+        <>
+          <div className="row apt-1 apb-1">
+            <h2 className="bg-header">Releases</h2>
+          </div>
+          <div className="col-lg-12 pl-0 lightgrey">No releases found.</div>
+        </>
       )}
 
       <EntityLogosSection hits={await logosForEntity("crew", crew.id)} title={`Collys with a ${crew.name} logo`} />

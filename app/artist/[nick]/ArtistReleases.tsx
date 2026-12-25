@@ -30,6 +30,10 @@ export interface ArtistReleaseRow {
 interface ArtistReleasesProps {
   rows: ArtistReleaseRow[];
   acronym: string;
+  // The crew page lists one crew's releases, so the Crew column would repeat
+  // the page title on every row; it passes false and its own heading.
+  showCrew?: boolean;
+  title?: string;
   initialSort: ReleaseSortKey;
   initialOrder: ReleaseSortOrder;
 }
@@ -52,9 +56,14 @@ const DEFAULT_SORT: ReleaseSortKey = "filename";
 export default function ArtistReleases({
   rows,
   acronym,
+  showCrew = true,
+  title,
   initialSort,
   initialOrder,
 }: ArtistReleasesProps) {
+  const columns = showCrew ? COLUMNS : COLUMNS.filter((c) => c.key !== "crew");
+  // Bootstrap's 12 columns split over 4 or 3 headers.
+  const col = showCrew ? "col-lg-3 pl-0" : "col-lg-4 pl-0";
   const [sort, setSort] = useState<{ key: ReleaseSortKey; order: ReleaseSortOrder }>({
     key: initialSort,
     order: initialOrder,
@@ -65,7 +74,7 @@ export default function ArtistReleases({
     [rows, sort],
   );
 
-  const headers = computeSortHeaders(COLUMNS, sort.key, sort.order, DEFAULT_SORT);
+  const headers = computeSortHeaders(columns, sort.key, sort.order, DEFAULT_SORT);
 
   function applySort(key: ReleaseSortKey) {
     setSort((prev) => {
@@ -82,7 +91,7 @@ export default function ArtistReleases({
   return (
     <>
       <div className="row apt-1 apb-1">
-        <h2 className="ap-1 bg-header">All {acronym} Releases</h2>
+        <h2 className="ap-1 bg-header">{title ?? `All ${acronym} Releases`}</h2>
       </div>
 
       {/* Clickable sort headers. The whole label is the click target; onClick
@@ -90,7 +99,7 @@ export default function ArtistReleases({
           open-in-new-tab and no-JS still work. apb-1 = 16px gap to the rows. */}
       <div className="col-lg-12 d-flex justify-content-between pl-0 apb-1">
         {headers.map((h) => (
-          <div key={h.key} className="col-lg-3 pl-0">
+          <div key={h.key} className={col}>
             <a
               className={h.className}
               href={h.href}
@@ -110,27 +119,29 @@ export default function ArtistReleases({
           key={r.colly_id}
           className="col-lg-12 d-flex justify-content-between pl-0"
         >
-          <div className="col-lg-3 pl-0">
+          <div className={col}>
             <ContentLink className="magenta" href={`/release/${r.filename}`}>
-              {r.filename.slice(0, 12)}
+              {showCrew ? r.filename.slice(0, 12) : r.filename}
             </ContentLink>
           </div>
-          <div className="col-lg-3 pl-0">
+          <div className={col}>
             <ContentLink className="magenta" href={`/release/${r.filename}`}>
               {r.name?.slice(0, 35) ?? r.filename}
             </ContentLink>
           </div>
-          <div className="col-lg-3 pl-0">
-            {r.crews.length > 0
-              ? r.crews.map((w, i) => (
-                  <span key={w.url}>
-                    {i > 0 && ", "}
-                    <ContentLink href={`/crew/${w.url}`}>{w.name}</ContentLink>
-                  </span>
-                ))
-              : "-"}
-          </div>
-          <div className="col-lg-3 pl-0">
+          {showCrew && (
+            <div className={col}>
+              {r.crews.length > 0
+                ? r.crews.map((w, i) => (
+                    <span key={w.url}>
+                      {i > 0 && ", "}
+                      <ContentLink href={`/crew/${w.url}`}>{w.name}</ContentLink>
+                    </span>
+                  ))
+                : "-"}
+            </div>
+          )}
+          <div className={col}>
             <span className="lightgrey">{r.year ?? "-"}</span>
           </div>
         </div>
