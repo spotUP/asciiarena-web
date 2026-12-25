@@ -5,6 +5,7 @@ vi.mock("@/lib/db", () => ({
     $queryRaw: vi.fn(),
     $queryRawUnsafe: vi.fn(),
     collys: { findFirst: vi.fn(), count: vi.fn() },
+    logos: { findFirst: vi.fn() },
     colly_logos: { count: vi.fn() },
     comments: { count: vi.fn() },
     artists_collys: { findMany: vi.fn() },
@@ -23,6 +24,7 @@ vi.mock("@/lib/generated/prisma/client", () => ({
 
 vi.mock("@/lib/collyText", () => ({
   readCollyText: vi.fn().mockReturnValue("line0\nlogo here\nline2"),
+  collyFilePath: vi.fn(),
 }));
 
 import { parsePagination, parseQuery, sliceLogoText, v1Envelope } from "@/lib/api-v1";
@@ -32,6 +34,12 @@ import { GET as LogosGET } from "@/app/api/v1/logos/route";
 import { GET as StatusGET } from "@/app/api/v1/status/route";
 import { GET as SearchGET } from "@/app/api/v1/search/route";
 import { GET as TopsGET } from "@/app/api/v1/tops/route";
+import { GET as CollyRawGET } from "@/app/api/v1/collys/[id]/raw/route";
+import { GET as SiteLogoGET } from "@/app/api/v1/site-logos/[id]/route";
+import { collyFilePath } from "@/lib/collyText";
+import { mkdtempSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import path from "path";
 import { prisma } from "@/lib/db";
 
 function req(url: string): Request {
@@ -165,4 +173,35 @@ describe("GET /api/v1/tops", () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+});
+
+describe("original ANSI data", () => {
+  it("GET /api/v1/collys/:id/raw returns the file bytes untouched", async () => {
+    resetV1RateLimit();
+    const bytes = Buffer.from([0x1b, 0x5b, 0x33, 0x31, 0x6d, 0xdb, 0xb0, 0x0d, 0x0a, 0x1a]);
+    const file = path.join(mkdtempSync(path.join(tmpdir(), "aa-raw-")), "x.ans");
+    writeFileSync(file, bytes);
+    vi.mocked(prisma.collys.findFirst).mockResolvedValueOnce({ id: 7, filename: "x.ans" } as never);
+    vi.mocked(collyFilePath).mockReturnValueOnce(file);
+    const res = await CollyRawGET(req("http://localhost/api/v1/collys/7/raw") as never, { params: Promise.resolve({ id: "7" }) });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/octet-stream");
+    expect(Buffer.from(await res.arrayBuffer()).equals(bytes)).toBe(true);
+  });
+
+  it("GET /api/v1/collys/:id/raw is 404 when the file is gone", async () => {
+    resetV1RateLimit();
+    vi.mocked(prisma.collys.findFirst).mockResolvedValueOnce({ id: 7, filename: "x.ans" } as never);
+    vi.mocked(collyFilePath).mockReturnValueOnce("/nonexistent/x.ans");
+    const res = await CollyRawGET(req("http://localhost/api/v1/collys/7/raw") as never, { params: Promise.resolve({ id: "7" }) });
+    expect(res.status).toBe(404);
+  });
+
+  it("GET /api/v1/site-logos/:id carries ansi_b64 for ANSI logos", async () => {
+    resetV1RateLimit();
+    vi.mocked(prisma.logos.findFirst).mockResolvedValueOnce({ logo_id: 3, author: "a", kind: "ansi", font: null, ascii: "", ansi_b64: "G1szMW0=" } as never);
+    const res = await SiteLogoGET(req("http://localhost/api/v1/site-logos/3") as never, { params: Promise.resolve({ id: "3" }) });
+    const body = (await res.json()) as { data: { ansi_b64: string | null; text: string } };
+    expect(body.data.ansi_b64).toBe("G1szMW0=");
+  });
 });

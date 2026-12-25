@@ -25,6 +25,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           "GET /api/v1/collys/:id/logos",
           "GET /api/v1/collys/:id/comments",
           "GET /api/v1/collys/:id/text",
+          "GET /api/v1/collys/:id/raw",
           "GET /api/v1/logos",
           "GET /api/v1/logos/:id",
           "GET /api/v1/site-logos",

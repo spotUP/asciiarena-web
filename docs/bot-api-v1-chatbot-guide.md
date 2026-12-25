@@ -173,4 +173,8 @@ promising, fan out to the dedicated list endpoint for full paging.
   links and may be null when the label matched nothing.
 - `site-logos` list items carry a 500-char `preview`; fetch the item URL for
   the full `text`.
+- ANSI art: `text` is plaintext only. For the original bytes use
+  `/api/v1/collys/:id/raw` (binary body, CP437, escapes and SAUCE intact) and,
+  for `kind=ansi` site logos, the `ansi_b64` field (base64; `text` is empty
+  for those).
 - Timestamps in the API are unix seconds where present.

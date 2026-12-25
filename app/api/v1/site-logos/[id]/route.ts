@@ -28,6 +28,8 @@ export async function GET(
           font: row.font,
           chars: ascii.length,
           text: ascii,
+          // Base64 of the original ANSI bytes; null for kind=ascii (use `text`).
+          ansi_b64: row.ansi_b64 ?? null,
           html_url: `/logos`,
           api_url: `/api/v1/site-logos/${Number(row.logo_id)}`,
         },

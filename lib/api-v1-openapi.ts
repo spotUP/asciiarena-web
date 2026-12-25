@@ -86,6 +86,13 @@ export function buildOpenApi(): Record<string, unknown> {
           responses: { "200": { description: "OK" } },
         },
       },
+      "/api/v1/collys/{id}/raw": {
+        get: {
+          summary: "Original bytes of one colly file (ANSI escapes and SAUCE intact), application/octet-stream",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "OK" }, "404": { description: "Not found" } },
+        },
+      },
       "/api/v1/logos": {
         get: {
           summary: "Search tagged logos across all collys (e.g. all logos by an artist)",
@@ -122,7 +129,7 @@ export function buildOpenApi(): Record<string, unknown> {
       },
       "/api/v1/site-logos/{id}": {
         get: {
-          summary: "One logo-wall entry with full text",
+          summary: "One logo-wall entry with full text; ANSI entries carry the original bytes in ansi_b64 (base64)",
           parameters: [{ name: "id", in: "path", required: true, schema: { type: "integer" } }],
           responses: { "200": { description: "OK" } },
         },

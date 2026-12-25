@@ -79,6 +79,7 @@ export async function GET(
           logos_url: `/api/v1/collys/${cid}/logos`,
           comments_url: `/api/v1/collys/${cid}/comments`,
           text_url: `/api/v1/collys/${cid}/text`,
+          raw_url: `/api/v1/collys/${cid}/raw`,
         },
       },
       { headers: { "Cache-Control": "public, max-age=60, stale-while-revalidate=300", ...v1RateHeaders(rl.remaining) } },

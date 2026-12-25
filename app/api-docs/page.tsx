@@ -22,6 +22,7 @@ const GROUPS: { title: string; rows: { method: string; path: string; desc: strin
       { method: "GET", path: "/api/v1/collys?q=&artist=&crew=&year=&type=&sort=&order=&page=&per_page=", desc: "List collys. Up to 100 per page" },
       { method: "GET", path: "/api/v1/collys/:id", desc: "Detail by numeric id OR filename" },
       { method: "GET", path: "/api/v1/collys/:id/text", desc: "Full decoded plaintext of the colly" },
+      { method: "GET", path: "/api/v1/collys/:id/raw", desc: "Original file bytes, ANSI codes intact" },
       { method: "GET", path: "/api/v1/collys/:id/comments", desc: "Comments on one colly" },
     ],
   },
@@ -37,7 +38,7 @@ const GROUPS: { title: string; rows: { method: string; path: string; desc: strin
     title: "LOGO WALL",
     rows: [
       { method: "GET", path: "/api/v1/site-logos?author=&kind=&q=", desc: "Standalone logos (kind ascii|ansi). List returns preview" },
-      { method: "GET", path: "/api/v1/site-logos/:id", desc: "One logo with full text" },
+      { method: "GET", path: "/api/v1/site-logos/:id", desc: "One logo with full text. ANSI logos: ansi_b64 holds the bytes" },
     ],
   },
   {
